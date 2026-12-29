@@ -37,7 +37,7 @@ exchange_blocked_until = {}
 exchange_blocked_lock = threading.Lock()
 market_scan_lock = threading.Lock()
 EXCHANGE_WORKERS = 2
-MARKET_SCAN_LIMIT = 8
+MARKET_SCAN_LIMIT = 4
 MARKET_CACHE_TTL = 60
 market_price_cache = {}
 market_rotation_index = 0
@@ -367,10 +367,18 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("⏳ Проверяю актуальные спотовые цены на биржах…")
         try:
             result = await coin_card(q, coin_id)
-            await q.message.reply_text(result)
+            # Replace the loading message itself so the user sees the result in place.
+            await q.edit_message_text(result)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                log.exception("Telegram rejected coin-card update")
+                await q.message.reply_text("Не удалось показать карточку. Нажми на монету ещё раз.")
         except Exception:
             log.exception("Coin card failed")
-            await q.message.reply_text("Не удалось получить данные. Попробуй ещё раз позже.")
+            try:
+                await q.edit_message_text("Не удалось получить данные. Попробуй ещё раз позже.")
+            except Exception:
+                await q.message.reply_text("Не удалось получить данные. Попробуй ещё раз позже.")
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.pop("await_search", False):

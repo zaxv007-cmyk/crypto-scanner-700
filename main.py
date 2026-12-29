@@ -22,10 +22,7 @@ EXCHANGE_IDS = ["binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget",
 STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_cache = {}
 
-def load_coins(force=False):
-    global COINS, COINS_AT
-    if COINS and not force and time.time() - COINS_AT < COIN_TTL:
-        return COINS
+def load_coins_from_coingecko():
     result = []
     for page in range(1, 8):
         response = requests.get(
@@ -35,14 +32,66 @@ def load_coins(force=False):
             timeout=20,
             headers={"accept": "application/json", "user-agent": "crypto-scanner-700/1.0"}
         )
+        if response.status_code == 429:
+            raise requests.HTTPError("CoinGecko rate limit (429)", response=response)
         response.raise_for_status()
         batch = response.json()
         if not batch:
             break
         result.extend(batch)
-        time.sleep(1.2)
+        time.sleep(2)
+    return result[:700]
+
+
+def load_coins_from_coinpaprika():
+    url = "https://api.coinpaprika.com/v1/tickers"
+    response = requests.get(url, params={"quotes": "USD"}, timeout=30,
+                            headers={"user-agent": "crypto-scanner-700/1.0"})
+    response.raise_for_status()
+    result = []
+    for item in response.json():
+        quotes = item.get("quotes", {}).get("USD", {})
+        rank = item.get("rank")
+        price = quotes.get("price")
+        if not rank or not price:
+            continue
+        result.append({
+            "id": item.get("id"),
+            "name": item.get("name", "Unknown"),
+            "symbol": item.get("symbol", ""),
+            "market_cap_rank": rank,
+            "current_price": price,
+            "price_change_percentage_24h": quotes.get("percent_change_24h"),
+            "market_cap": quotes.get("market_cap", 0),
+        })
+    result.sort(key=lambda coin: coin["market_cap_rank"])
+    return result[:700]
+
+
+def load_coins(force=False):
+    global COINS, COINS_AT
+    if COINS and not force and time.time() - COINS_AT < COIN_TTL:
+        return COINS
+
+    try:
+        result = load_coins_from_coingecko()
+        source = "CoinGecko"
+    except Exception as primary_error:
+        log.warning("CoinGecko unavailable (%s); trying CoinPaprika fallback", primary_error)
+        try:
+            result = load_coins_from_coinpaprika()
+            source = "CoinPaprika"
+        except Exception:
+            log.exception("Both CoinGecko and CoinPaprika failed")
+            # Keep the last good in-memory snapshot rather than replacing it with nothing.
+            if COINS:
+                log.warning("Using stale cached coin list")
+                return COINS
+            raise
+
     COINS = result[:700]
     COINS_AT = time.time()
+    log.info("Loaded %s coins from %s", len(COINS), source)
     return COINS
 
 def get_exchange(exchange_id):

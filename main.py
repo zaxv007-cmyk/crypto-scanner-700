@@ -5,7 +5,6 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import requests
-import ccxt
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
@@ -30,17 +29,10 @@ EXCHANGE_IDS = [
     "biconomy", "bitvavo", "bitpanda", "exmo", "cex", "btcmarkets",
     "independentreserve", "upbit", "bithumb", "bitbank", "bitflyer",
 ]
-CCXT_EXCHANGE_IDS = [exchange_id for exchange_id in EXCHANGE_IDS if hasattr(ccxt, exchange_id)]
-UNSUPPORTED_EXCHANGE_IDS = [exchange_id for exchange_id in EXCHANGE_IDS if exchange_id not in CCXT_EXCHANGE_IDS]
 STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_blocked_until = {}
 exchange_blocked_lock = threading.Lock()
 market_scan_lock = threading.Lock()
-EXCHANGE_WORKERS = 2
-MARKET_SCAN_LIMIT = 4
-MARKET_CACHE_TTL = 60
-market_price_cache = {}
-market_rotation_index = 0
 
 def load_coins_from_coingecko():
     result = []
@@ -437,9 +429,7 @@ async def run_bot():
     port = int(os.getenv("PORT", "10000"))
     server = await asyncio.start_server(handle_health, "0.0.0.0", port)
     log.info("Health web server listening on port %s", port)
-    log.info("Exchange configuration: %s listed, %s supported by installed CCXT", len(EXCHANGE_IDS), len(CCXT_EXCHANGE_IDS))
-    if UNSUPPORTED_EXCHANGE_IDS:
-        log.warning("These exchange IDs are not supported by installed CCXT: %s", ", ".join(UNSUPPORTED_EXCHANGE_IDS))
+    log.info("Exchange registry: %s configured; lightweight live REST checks: %s", len(EXCHANGE_IDS), ", ".join(LIVE_REST_EXCHANGES))
 
     try:
         async with app:

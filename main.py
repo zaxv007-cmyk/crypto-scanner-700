@@ -337,12 +337,19 @@ def market_prices(base):
         with ThreadPoolExecutor(max_workers=5) as pool:
             results = list(pool.map(lambda exchange: _rest_ticker(exchange, base), LIVE_REST_EXCHANGES))
         rows = [row for row in results if row is not None]
-        market_price_cache[base] = (time.time(), rows)
+        live_ids = {row[0] for row in rows}
+        statuses = {
+            exchange: ("✅ котировка получена" if exchange in live_ids
+                       else "⚠️ нет котировки: пара отсутствует или API недоступен")
+            for exchange in LIVE_REST_EXCHANGES
+        }
+        snapshot = {"rows": rows, "statuses": statuses}
+        market_price_cache[base] = (time.time(), snapshot)
         if len(market_price_cache) > 50:
             for old_key in sorted(market_price_cache, key=lambda key: market_price_cache[key][0])[:25]:
                 market_price_cache.pop(old_key, None)
-        log.info("Spot arbitrage scan %s: %s/%s exchanges returned valid bid/ask", base, len(rows), len(LIVE_REST_EXCHANGES))
-        return rows
+        log.info("Spot scan %s: %s/%s exchanges returned valid bid/ask", base, len(rows), len(LIVE_REST_EXCHANGES))
+        return snapshot
 
 
 def fmt_price(value):
@@ -466,7 +473,9 @@ async def coin_card(query, coin_id):
     if not coin:
         return "Монета не найдена в текущем списке ТОП-700."
     base = coin["symbol"].upper()
-    rows = await asyncio.to_thread(market_prices, base)
+    scan = await asyncio.to_thread(market_prices, base)
+    rows = scan["rows"]
+    statuses = scan["statuses"]
     change = coin.get("price_change_percentage_24h")
     change_text = "нет данных" if change is None else f"{change:+.2f}%"
     lines = [
@@ -475,7 +484,8 @@ async def coin_card(query, coin_id):
         f"Источник списка: {COIN_SOURCE}",
         f"Изменение за 24ч: {change_text}",
         "",
-        f"🌐 Биржи с реальными котировками: {len(rows)} из {len(LIVE_REST_EXCHANGES)} подключённых адаптеров",
+        f"🌐 Полная проверка списка: {len(LIVE_REST_EXCHANGES)} из {len(LIVE_REST_EXCHANGES)} бирж",
+        f"✅ Получили котировку: {len(rows)} | ⚠️ Без котировки: {len(LIVE_REST_EXCHANGES) - len(rows)}",
     ]
     opportunities = []
     for quote in ("USDT", "USDC", "USD"):
@@ -508,10 +518,14 @@ async def coin_card(query, coin_id):
         lines += ["", "📋 Котировки Bid / Ask:"]
         for exchange, symbol, bid, ask, quote in sorted(rows, key=lambda row: row[3]):
             lines.append(f"• {exchange} {symbol}: {fmt_price(bid)} / {fmt_price(ask)}")
+    lines += ["", "📊 СТАТУС КАЖДОЙ ПОДКЛЮЧЁННОЙ БИРЖИ:"]
+    for exchange in LIVE_REST_EXCHANGES:
+        lines.append(f"• {exchange}: {statuses[exchange]}")
     lines += [
         "",
-        f"Проверяется {len(LIVE_REST_EXCHANGES)} бесплатных публичных API; обновление кэша — до {MARKET_CACHE_TTL} сек.",
-        "Это текущий подключённый охват, а не все биржи мира. Регионально недоступные API не обходятся и не учитываются.",
+        f"Проверены все {len(LIVE_REST_EXCHANGES)} адаптеров; обновление кэша — до {MARKET_CACHE_TTL} сек.",
+        "Статус «нет котировки» означает, что API не вернул подходящую пару с корректными Bid/Ask; это может быть отсутствие пары, ограничение региона или временная ошибка.",
+        "Список показывает все биржи, подключённые к боту, но не все существующие биржи мира.",
     ]
     return "\n".join(lines)
 

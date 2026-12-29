@@ -221,7 +221,28 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await do_search(update.message, update.message.text)
 
-def main():
+async def handle_health(reader, writer):
+    try:
+        await reader.readline()
+        while True:
+            line = await reader.readline()
+            if line in (b"\r\n", b"\n", b""):
+                break
+        body = b"Crypto scanner bot is running"
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode()
+            + b"Connection: close\r\n\r\n"
+            + body
+        )
+        await writer.drain()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def run_bot():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -229,14 +250,28 @@ def main():
     app.add_handler(CommandHandler("search", search_cmd))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-    log.info("Bot is starting")
-    # Python 3.14 no longer implicitly creates a main-thread event loop.
-    # Ensure one exists before python-telegram-bot starts polling.
+
+    port = int(os.getenv("PORT", "10000"))
+    server = await asyncio.start_server(handle_health, "0.0.0.0", port)
+    log.info("Health web server listening on port %s", port)
+
     try:
-        asyncio.get_event_loop()
-    except RuntimeError:
-        asyncio.set_event_loop(asyncio.new_event_loop())
-    app.run_polling(drop_pending_updates=True)
+        async with app:
+            await app.start()
+            await app.updater.start_polling(drop_pending_updates=True)
+            log.info("Telegram bot polling started")
+            await asyncio.Event().wait()
+    finally:
+        if app.updater and app.updater.running:
+            await app.updater.stop()
+        if app.running:
+            await app.stop()
+        server.close()
+        await server.wait_closed()
+
+
+def main():
+    asyncio.run(run_bot())
 
 if __name__ == "__main__":
     main()

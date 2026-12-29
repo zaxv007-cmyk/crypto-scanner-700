@@ -2,6 +2,8 @@ import os
 import time
 import logging
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import ccxt
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -30,6 +32,8 @@ EXCHANGE_IDS = [
 ]
 STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_cache = {}
+exchange_cache_lock = threading.Lock()
+exchange_locks = {}
 
 def load_coins_from_coingecko():
     result = []
@@ -105,17 +109,25 @@ def load_coins(force=False):
     return COINS
 
 def get_exchange(exchange_id):
-    if exchange_id not in exchange_cache:
-        cls = getattr(ccxt, exchange_id)
-        ex = cls({"enableRateLimit": True, "timeout": 12000})
-        exchange_cache[exchange_id] = ex
-    return exchange_cache[exchange_id]
+    # One reusable CCXT client per exchange keeps its rate limiter and market cache.
+    with exchange_cache_lock:
+        if exchange_id not in exchange_cache:
+            cls = getattr(ccxt, exchange_id, None)
+            if cls is None:
+                raise ValueError(f"Exchange is not available in this CCXT version: {exchange_id}")
+            exchange_cache[exchange_id] = cls({
+                "enableRateLimit": True,
+                "timeout": 7000,
+            })
+            exchange_locks[exchange_id] = threading.Lock()
+        return exchange_cache[exchange_id]
 
-def market_prices(base):
-    rows = []
-    for exchange_id in EXCHANGE_IDS:
-        try:
-            ex = get_exchange(exchange_id)
+
+def _scan_one_exchange(exchange_id, base):
+    try:
+        ex = get_exchange(exchange_id)
+        # A single exchange client must not be used concurrently by multiple handlers.
+        with exchange_locks[exchange_id]:
             if not ex.markets:
                 ex.load_markets()
             found = None
@@ -126,14 +138,25 @@ def market_prices(base):
                     found = symbol
                     break
             if not found:
-                continue
+                return None
             ticker = ex.fetch_ticker(found)
             price = ticker.get("last")
             if price is None:
-                continue
-            rows.append((exchange_id, found, float(price), ticker.get("percentage")))
-        except Exception as exc:
-            log.warning("Exchange %s skipped for %s: %s", exchange_id, base, exc)
+                return None
+            return (exchange_id, found, float(price), ticker.get("percentage"))
+    except Exception as exc:
+        # A failed exchange must not stop the remaining 37 checks.
+        log.warning("Exchange %s skipped for %s: %s", exchange_id, base, str(exc)[:220])
+        return None
+
+
+def market_prices(base):
+    # Check exchanges concurrently: a slow or blocked API no longer holds up the whole scan.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), EXCHANGE_IDS))
+    rows = [row for row in results if row is not None]
+    log.info("Spot scan complete for %s: %s/%s exchanges returned a price",
+             base, len(rows), len(EXCHANGE_IDS))
     return rows
 
 def fmt_price(value):

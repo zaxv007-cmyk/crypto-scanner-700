@@ -30,6 +30,8 @@ EXCHANGE_IDS = [
     "biconomy", "bitvavo", "bitpanda", "exmo", "cex", "btcmarkets",
     "independentreserve", "upbit", "bithumb", "bitbank", "bitflyer",
 ]
+CCXT_EXCHANGE_IDS = [exchange_id for exchange_id in EXCHANGE_IDS if hasattr(ccxt, exchange_id)]
+UNSUPPORTED_EXCHANGE_IDS = [exchange_id for exchange_id in EXCHANGE_IDS if exchange_id not in CCXT_EXCHANGE_IDS]
 STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_cache = {}
 exchange_cache_lock = threading.Lock()
@@ -171,10 +173,10 @@ def _scan_one_exchange(exchange_id, base):
 def market_prices(base):
     # Check exchanges concurrently: a slow or blocked API no longer holds up the whole scan.
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), EXCHANGE_IDS))
+        results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), CCXT_EXCHANGE_IDS))
     rows = [row for row in results if row is not None]
     log.info("Spot scan complete for %s: %s/%s exchanges returned a price",
-             base, len(rows), len(EXCHANGE_IDS))
+             base, len(rows), len(CCXT_EXCHANGE_IDS))
     return rows
 
 def fmt_price(value):
@@ -308,7 +310,7 @@ async def coin_card(query, coin_id):
         f"Изменение за 24ч: {change_text}",
         f"Капитализация: ${coin.get('market_cap', 0):,}",
         "",
-        f"🏦 СПОТОВЫЕ цены (котировки: {len(prices)} из {len(EXCHANGE_IDS)} бирж):"
+        f"🏦 СПОТОВЫЕ цены (котировки: {len(prices)} из {len(CCXT_EXCHANGE_IDS)} доступных в CCXT; в списке {len(EXCHANGE_IDS)}):"
     ]
     if prices:
         for ex, symbol, price, pct in sorted(prices, key=lambda x: x[2]):
@@ -379,6 +381,9 @@ async def run_bot():
     port = int(os.getenv("PORT", "10000"))
     server = await asyncio.start_server(handle_health, "0.0.0.0", port)
     log.info("Health web server listening on port %s", port)
+    log.info("Exchange configuration: %s listed, %s supported by installed CCXT", len(EXCHANGE_IDS), len(CCXT_EXCHANGE_IDS))
+    if UNSUPPORTED_EXCHANGE_IDS:
+        log.warning("These exchange IDs are not supported by installed CCXT: %s", ", ".join(UNSUPPORTED_EXCHANGE_IDS))
 
     try:
         async with app:

@@ -682,6 +682,7 @@ async def show_arbitrage_top10(query, force=False):
             await query.message.reply_text("Не удалось выполнить сканирование ТОП-10. Попробуй позже.")
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    log.info("Received /start command: chat_id=%s user_id=%s", update.effective_chat.id if update.effective_chat else None, update.effective_user.id if update.effective_user else None)
     keyboard = [[InlineKeyboardButton("🏆 ТОП-10 арбитражных разниц", callback_data="arbtop")],
                 [InlineKeyboardButton("📊 ТОП-700 монет", callback_data="top:0")],
                 [InlineKeyboardButton("🔎 Найти монету", callback_data="search")]]
@@ -926,7 +927,7 @@ async def run_bot():
     try:
         async with app:
             await app.start()
-            await app.updater.start_polling(drop_pending_updates=True)
+            await app.updater.start_polling(drop_pending_updates=False)
             log.info("Telegram bot polling started")
             await asyncio.Event().wait()
     finally:

@@ -125,6 +125,7 @@ MARKET_CACHE_TTL = 15
 TOP10_CACHE = None
 TOP10_CACHE_AT = 0
 TOP10_CACHE_TTL = 60
+MIN_QUOTE_VOLUME_24H = 1_000_000
 TOP10_SCAN_LOCK = threading.Lock()
 
 
@@ -503,10 +504,14 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
             try:
                 bid = float(ticker.get("bid") or 0)
                 ask = float(ticker.get("ask") or 0)
+                quote_volume = float(ticker.get("quoteVolume") or 0)
             except (TypeError, ValueError):
                 continue
+            # Require at least $1m equivalent of 24h turnover in this exact quote market.
+            if quote_volume < MIN_QUOTE_VOLUME_24H:
+                continue
             if bid > 0 and ask > 0 and ask >= bid:
-                found.append((base, quote, exchange_id, bid, ask))
+                found.append((base, quote, exchange_id, bid, ask, quote_volume))
         return exchange_id, found
     except Exception as exc:
         log.warning("Bulk ticker scan failed on %s: %s", exchange_id, str(exc)[:160])
@@ -546,8 +551,8 @@ def scan_top10_sync(coins, force=False):
 
         # Group only identical base/quote markets; USD, USDT and USDC are never mixed.
         grouped = {}
-        for base, quote, exchange, bid, ask in all_quotes:
-            grouped.setdefault((base, quote), []).append((exchange, bid, ask))
+        for base, quote, exchange, bid, ask, quote_volume in all_quotes:
+            grouped.setdefault((base, quote), []).append((exchange, bid, ask, quote_volume))
 
         ranked = []
         for (base, quote), quotes in grouped.items():
@@ -563,6 +568,7 @@ def scan_top10_sync(coins, force=False):
                     "base": base, "quote": quote, "buy_exchange": buy[0],
                     "buy_ask": buy[2], "sell_exchange": sell[0],
                     "sell_bid": sell[1], "spread": spread,
+                    "buy_volume_24h": buy[3], "sell_volume_24h": sell[3],
                 })
 
         # A ticker can appear under multiple stablecoin quotes; keep the best valid route per coin.
@@ -618,7 +624,7 @@ async def show_arbitrage_top10(query, force=False):
             "🏆 ТОП-10 СПОТОВЫХ АРБИТРАЖНЫХ РАЗНИЦ",
             f"Обновлено: {snapshot['timestamp']} (Киев)",
             f"Монет в сканировании: {snapshot['coin_count']} | "
-            f"Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']}",
+            f"Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']} | фильтр объёма: ≥ $1 млн/24ч",
             "",
         ]
         if snapshot["rows"]:
@@ -634,7 +640,7 @@ async def show_arbitrage_top10(query, force=False):
             lines.append("Пока не найдено положительных разниц между доступными биржами.")
         lines += [
             "",
-            "⚠️ Показан валовый спред по лучшим Bid/Ask, без комиссий, глубины стакана и проскальзывания.",
+            "⚠️ Фильтр: объём каждой пары ≥ $1 млн за 24ч. Спред валовый, без комиссий, глубины стакана и проскальзывания.",
             "Сканируются публичные спотовые тикеры; недоступные из региона/API биржи в результат не попадут.",
         ]
         await query.edit_message_text(

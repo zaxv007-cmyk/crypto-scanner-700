@@ -4,13 +4,13 @@ Free Telegram bot for browsing the top 700 cryptocurrencies and comparing public
 
 ## Features
 - Top 700 coins by market capitalization via CoinGecko, with CoinPaprika fallback.
-- Public spot bid/ask comparison across 21 configured exchange adapters.
+- Public spot bid/ask comparison across 22 configured exchange adapters.
 - Finds the best positive cross-exchange spread for matching USDT, USDC, or USD quote markets.
 - No exchange API keys or paid market-data subscriptions.
 - Short in-memory cache and bounded concurrency for a free hosting tier.
 
 ## Configured public exchange adapters
-Binance, Bybit, OKX, KuCoin, Gate.io, MEXC, Bitget, HTX, Coinbase Exchange, Kraken, Bitstamp, WhiteBIT, Crypto.com Exchange, BingX, Bitrue, Bitvavo, Bitfinex, Poloniex, Phemex, BitMart, CoinEx, and LBank.
+Binance, Bybit, OKX, KuCoin, Gate.io, MEXC, Bitget, HTX, Coinbase Exchange, Kraken, Bitstamp, WhiteBIT, Crypto.com Exchange, BingX, Bitrue, Bitvavo, Bitfinex, Poloniex, Phemex, BitMart, CoinEx, and LBank (22 adapters total).
 
 The bot only counts a venue as live when its public endpoint returns a valid bid and ask for the selected coin. This list is not every exchange in the world. Public API access and pair availability can vary by hosting region and time; regional restrictions are not bypassed.
 

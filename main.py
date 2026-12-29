@@ -237,7 +237,7 @@ async def coin_card(query, coin_id):
     lines = [
         f"🪙 {coin['name']} ({base})",
         f"Ранг: #{coin.get('market_cap_rank', '—')}",
-        f"CoinGecko: {fmt_price(float(coin['current_price']))}",
+        f"{COIN_SOURCE}: {fmt_price(float(coin[\'current_price\']))}",
         f"Изменение за 24ч: {change_text}",
         f"Капитализация: ${coin.get('market_cap', 0):,}",
         "",

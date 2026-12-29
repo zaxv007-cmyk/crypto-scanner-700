@@ -107,90 +107,143 @@ def load_coins(force=False):
     log.info("Loaded %s coins from %s", len(COINS), source)
     return COINS
 
-# Lightweight public REST ticker adapters. Avoid loading huge CCXT market catalogs
-# on every Telegram button press (the main cause of slow scans and memory spikes).
-LIVE_REST_EXCHANGES = ["okx", "gateio", "mexc", "bitget", "htx", "coinbase"]
+# Public spot best-bid/best-ask adapters. No API keys and no CCXT market-catalog loading.
+# This is an expandable registry: only endpoints that return real quotes count as live.
+LIVE_REST_EXCHANGES = [
+    "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget",
+    "htx", "coinbase", "kraken", "bitstamp", "whitebit", "cryptocom",
+]
 LIVE_REST_TIMEOUT = 3.5
 market_scan_lock = threading.Lock()
 market_price_cache = {}
-MARKET_CACHE_TTL = 30
+MARKET_CACHE_TTL = 15
 
 
 def _rest_ticker(exchange_id, base):
     headers = {"User-Agent": "crypto-scanner-700/1.0", "Accept": "application/json"}
     for quote in ("USDT", "USDC", "USD"):
         try:
-            if exchange_id == "okx":
-                inst = f"{base}-{quote}"
-                r = requests.get("https://www.okx.com/api/v5/market/ticker",
-                                 params={"instId": inst}, headers=headers, timeout=LIVE_REST_TIMEOUT)
-                r.raise_for_status()
-                data = r.json().get("data") or []
-                if data:
-                    row = data[0]
-                    price = float(row.get("last") or 0)
-                    open_price = float(row.get("open24h") or 0)
-                    pct = ((price / open_price) - 1) * 100 if open_price else None
-                    if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
-            elif exchange_id == "gateio":
-                pair = f"{base}_{quote}"
-                r = requests.get("https://api.gateio.ws/api/v4/spot/tickers",
-                                 params={"currency_pair": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
-                r.raise_for_status()
-                data = r.json()
-                if data:
-                    row = data[0]
-                    price = float(row.get("last") or 0)
-                    pct = float(row["change_percentage"]) if row.get("change_percentage") else None
-                    if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
-            elif exchange_id == "mexc":
-                pair = f"{base}{quote}"
-                r = requests.get("https://api.mexc.com/api/v3/ticker/24hr",
-                                 params={"symbol": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+            bid = ask = 0.0
+            symbol = f"{base}/{quote}"
+            if exchange_id == "binance":
+                r = requests.get("https://api.binance.com/api/v3/ticker/bookTicker",
+                                 params={"symbol": f"{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code in (403, 451):
+                    return None
+                if r.status_code == 400:
+                    continue
                 r.raise_for_status()
                 row = r.json()
-                price = float(row.get("lastPrice") or 0)
-                pct = float(row["priceChangePercent"]) if row.get("priceChangePercent") else None
-                if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+                bid, ask = float(row.get("bidPrice") or 0), float(row.get("askPrice") or 0)
+            elif exchange_id == "bybit":
+                r = requests.get("https://api.bybit.com/v5/market/tickers",
+                                 params={"category": "spot", "symbol": f"{base}{quote}"},
+                                 headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code in (403, 451):
+                    return None
+                r.raise_for_status()
+                rows = (r.json().get("result") or {}).get("list") or []
+                if not rows:
+                    continue
+                bid, ask = float(rows[0].get("bid1Price") or 0), float(rows[0].get("ask1Price") or 0)
+            elif exchange_id == "okx":
+                r = requests.get("https://www.okx.com/api/v5/market/ticker",
+                                 params={"instId": f"{base}-{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                rows = r.json().get("data") or []
+                if not rows:
+                    continue
+                bid, ask = float(rows[0].get("bidPx") or 0), float(rows[0].get("askPx") or 0)
+            elif exchange_id == "kucoin":
+                r = requests.get("https://api.kucoin.com/api/v1/market/orderbook/level1",
+                                 params={"symbol": f"{base}-{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code in (403, 451):
+                    return None
+                r.raise_for_status()
+                row = r.json().get("data") or {}
+                bid, ask = float(row.get("bestBid") or 0), float(row.get("bestAsk") or 0)
+            elif exchange_id == "gateio":
+                r = requests.get("https://api.gateio.ws/api/v4/spot/tickers",
+                                 params={"currency_pair": f"{base}_{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                rows = r.json()
+                if not rows:
+                    continue
+                bid, ask = float(rows[0].get("highest_bid") or 0), float(rows[0].get("lowest_ask") or 0)
+            elif exchange_id == "mexc":
+                r = requests.get("https://api.mexc.com/api/v3/ticker/bookTicker",
+                                 params={"symbol": f"{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 400:
+                    continue
+                r.raise_for_status()
+                row = r.json()
+                bid, ask = float(row.get("bidPrice") or 0), float(row.get("askPrice") or 0)
             elif exchange_id == "bitget":
-                pair = f"{base}{quote}"
                 r = requests.get("https://api.bitget.com/api/v2/spot/market/tickers",
-                                 params={"symbol": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                                 params={"symbol": f"{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
                 r.raise_for_status()
-                data = r.json().get("data") or []
-                if data:
-                    row = data[0]
-                    price = float(row.get("lastPr") or 0)
-                    open_price = float(row.get("open") or 0)
-                    pct = ((price / open_price) - 1) * 100 if open_price else None
-                    if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+                rows = r.json().get("data") or []
+                if not rows:
+                    continue
+                bid, ask = float(rows[0].get("bidPr") or 0), float(rows[0].get("askPr") or 0)
             elif exchange_id == "htx":
-                pair = f"{base}{quote}".lower()
                 r = requests.get("https://api.huobi.pro/market/detail/merged",
-                                 params={"symbol": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                                 params={"symbol": f"{base}{quote}".lower()}, headers=headers, timeout=LIVE_REST_TIMEOUT)
                 r.raise_for_status()
-                tick = (r.json().get("tick") or {})
-                price = float(tick.get("close") or 0)
-                open_price = float(tick.get("open") or 0)
-                pct = ((price / open_price) - 1) * 100 if open_price else None
-                if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+                tick = r.json().get("tick") or {}
+                bid, ask = float((tick.get("bid") or [0])[0]), float((tick.get("ask") or [0])[0])
             elif exchange_id == "coinbase":
-                pair = f"{base}-{quote}"
-                r = requests.get(f"https://api.exchange.coinbase.com/products/{pair}/ticker",
+                r = requests.get(f"https://api.exchange.coinbase.com/products/{base}-{quote}/ticker",
                                  headers=headers, timeout=LIVE_REST_TIMEOUT)
                 if r.status_code == 404:
                     continue
                 r.raise_for_status()
                 row = r.json()
-                price = float(row.get("price") or 0)
-                if price > 0: return (exchange_id, f"{base}/{quote}", price, None)
+                bid, ask = float(row.get("bid") or 0), float(row.get("ask") or 0)
+            elif exchange_id == "kraken":
+                r = requests.get("https://api.kraken.com/0/public/Ticker",
+                                 params={"pair": f"{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 400:
+                    continue
+                r.raise_for_status()
+                data = r.json().get("result") or {}
+                if not data:
+                    continue
+                row = next(iter(data.values()))
+                bid, ask = float((row.get("b") or [0])[0]), float((row.get("a") or [0])[0])
+            elif exchange_id == "bitstamp":
+                pair = f"{base}{quote}".lower()
+                r = requests.get(f"https://www.bitstamp.net/api/v2/order_book/{pair}/",
+                                 headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                bid = float((data.get("bids") or [[0]])[0][0])
+                ask = float((data.get("asks") or [[0]])[0][0])
+            elif exchange_id == "whitebit":
+                r = requests.get("https://whitebit.com/api/v4/public/ticker",
+                                 params={"market": f"{base}_{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                row = r.json() if isinstance(r.json(), dict) else {}
+                bid, ask = float(row.get("highestBid") or 0), float(row.get("lowestAsk") or 0)
+            elif exchange_id == "cryptocom":
+                r = requests.get("https://api.crypto.com/exchange/v1/public/get-ticker",
+                                 params={"instrument_name": f"{base}_{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                rows = (r.json().get("result") or {}).get("data") or []
+                if not rows:
+                    continue
+                bid, ask = float(rows[0].get("b") or 0), float(rows[0].get("k") or 0)
+            if bid > 0 and ask > 0 and ask >= bid:
+                return (exchange_id, symbol, bid, ask, quote)
         except requests.RequestException as exc:
-            log.warning("REST exchange %s skipped for %s/%s: %s",
-                        exchange_id, base, quote, str(exc)[:140])
+            log.warning("Exchange %s unavailable for %s/%s: %s", exchange_id, base, quote, str(exc)[:100])
             break
-        except (ValueError, TypeError, KeyError, IndexError) as exc:
-            log.warning("REST exchange %s returned invalid ticker for %s/%s: %s",
-                        exchange_id, base, quote, str(exc)[:140])
+        except (ValueError, TypeError, KeyError, IndexError, StopIteration) as exc:
+            log.warning("Invalid response from %s for %s/%s: %s", exchange_id, base, quote, str(exc)[:100])
             break
     return None
 
@@ -200,22 +253,19 @@ def market_prices(base):
     cached = market_price_cache.get(base)
     if cached and now - cached[0] < MARKET_CACHE_TTL:
         return cached[1]
-
     with market_scan_lock:
         now = time.time()
         cached = market_price_cache.get(base)
         if cached and now - cached[0] < MARKET_CACHE_TTL:
             return cached[1]
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            results = list(pool.map(lambda ex: _rest_ticker(ex, base), LIVE_REST_EXCHANGES))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda exchange: _rest_ticker(exchange, base), LIVE_REST_EXCHANGES))
         rows = [row for row in results if row is not None]
         market_price_cache[base] = (time.time(), rows)
-        if len(market_price_cache) > 40:
-            oldest = sorted(market_price_cache, key=lambda key: market_price_cache[key][0])[:20]
-            for key in oldest:
-                market_price_cache.pop(key, None)
-        log.info("REST spot scan complete for %s: %s/%s live endpoints responded",
-                 base, len(rows), len(LIVE_REST_EXCHANGES))
+        if len(market_price_cache) > 50:
+            for old_key in sorted(market_price_cache, key=lambda key: market_price_cache[key][0])[:25]:
+                market_price_cache.pop(old_key, None)
+        log.info("Spot arbitrage scan %s: %s/%s exchanges returned valid bid/ask", base, len(rows), len(LIVE_REST_EXCHANGES))
         return rows
 
 
@@ -336,32 +386,57 @@ async def do_search(message, query):
 
 async def coin_card(query, coin_id):
     coins = await get_coins()
-    coin = next((c for c in coins if c["id"] == coin_id), None)
+    coin = next((item for item in coins if item["id"] == coin_id), None)
     if not coin:
         return "Монета не найдена в текущем списке ТОП-700."
     base = coin["symbol"].upper()
-    prices = await asyncio.to_thread(market_prices, base)
+    rows = await asyncio.to_thread(market_prices, base)
     change = coin.get("price_change_percentage_24h")
     change_text = "нет данных" if change is None else f"{change:+.2f}%"
     lines = [
         f"🪙 {coin['name']} ({base})",
         f"Ранг: #{coin.get('market_cap_rank', '—')}",
-        f"{COIN_SOURCE}: {fmt_price(float(coin['current_price']))}",
+        f"Источник списка: {COIN_SOURCE}",
         f"Изменение за 24ч: {change_text}",
-        f"Капитализация: ${coin.get('market_cap', 0):,}",
         "",
-        f"🏦 СПОТОВЫЕ цены: {len(prices)} из {len(LIVE_REST_EXCHANGES)} API ответили (в реестре {len(EXCHANGE_IDS)} бирж):"
+        f"🌐 Биржи с реальными котировками: {len(rows)} из {len(LIVE_REST_EXCHANGES)} подключённых адаптеров",
     ]
-    if prices:
-        for ex, symbol, price, pct in sorted(prices, key=lambda x: x[2]):
-            p = "—" if pct is None else f" | 24ч {pct:+.2f}%"
-            lines.append(f"• {ex}: {fmt_price(price)} ({symbol}){p}")
-        low, high = min(x[2] for x in prices), max(x[2] for x in prices)
-        spread = ((high / low) - 1) * 100 if low else 0
-        lines += ["", f"Разница между лучшей и худшей найденной ценой: {spread:.3f}%"]
+    opportunities = []
+    for quote in ("USDT", "USDC", "USD"):
+        same_quote = [row for row in rows if row[4] == quote]
+        if len(same_quote) < 2:
+            continue
+        buy = min(same_quote, key=lambda row: row[3])
+        sell = max(same_quote, key=lambda row: row[2])
+        if buy[0] != sell[0] and buy[3] > 0:
+            gross_pct = (sell[2] / buy[3] - 1) * 100
+            if gross_pct > 0:
+                opportunities.append((gross_pct, buy, sell))
+    if opportunities:
+        gross_pct, buy, sell = max(opportunities, key=lambda item: item[0])
+        lines += [
+            "",
+            "🏆 ЛУЧШАЯ СПОТОВАЯ СВЯЗКА",
+            f"🟢 Купить на {buy[0]}: {fmt_price(buy[3])} ({buy[1]})",
+            f"🔴 Продать на {sell[0]}: {fmt_price(sell[2])} ({sell[1]})",
+            f"Разница до комиссий: +{gross_pct:.3f}%",
+            f"Валовая разница на 1 000 USD: {1000 * gross_pct / 100:.2f} USD",
+            "",
+            "Используются Ask для покупки и Bid для продажи — это реальные лучшие цены верхнего уровня стакана.",
+            "Комиссии, глубина стакана, проскальзывание, вывод и перевод между биржами пока не вычтены.",
+            "Для реального арбитража обычно нужны заранее размещённые средства на обеих биржах.",
+        ]
     else:
-        lines.append("Сейчас ни одна проверяемая биржа не вернула котировку. Возможны временные ошибки API или региональные ограничения.")
-    lines += ["", "Проверяются публичные REST API выбранных бирж. Остальные площадки пока не включены в быстрый режим сканирования.", "Данные могут задерживаться. Разница цен не учитывает комиссии, глубину стакана и проскальзывание."]
+        lines += ["", "Положительная связка между разными биржами с одинаковой валютой котировки сейчас не найдена."]
+    if rows:
+        lines += ["", "📋 Котировки Bid / Ask:"]
+        for exchange, symbol, bid, ask, quote in sorted(rows, key=lambda row: row[3]):
+            lines.append(f"• {exchange} {symbol}: {fmt_price(bid)} / {fmt_price(ask)}")
+    lines += [
+        "",
+        f"Проверяется {len(LIVE_REST_EXCHANGES)} бесплатных публичных API; обновление кэша — до {MARKET_CACHE_TTL} сек.",
+        "Это текущий подключённый охват, а не все биржи мира. Регионально недоступные API не обходятся и не учитываются.",
+    ]
     return "\n".join(lines)
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -429,7 +504,7 @@ async def run_bot():
     port = int(os.getenv("PORT", "10000"))
     server = await asyncio.start_server(handle_health, "0.0.0.0", port)
     log.info("Health web server listening on port %s", port)
-    log.info("Exchange registry: %s configured; lightweight live REST checks: %s", len(EXCHANGE_IDS), ", ".join(LIVE_REST_EXCHANGES))
+    log.info("Exchange registry: %s listed; live public REST adapters: %s", len(EXCHANGE_IDS), ", ".join(LIVE_REST_EXCHANGES))
 
     try:
         async with app:

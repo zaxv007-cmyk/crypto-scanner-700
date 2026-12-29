@@ -519,16 +519,16 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
                 pass
 
 
-def scan_top10_sync(coins):
+def scan_top10_sync(coins, force=False):
     """Scan the TOP-700 with one bulk ticker request per exchange, not per coin."""
     global TOP10_CACHE, TOP10_CACHE_AT
     now = time.time()
-    if TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
+    if not force and TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
         return TOP10_CACHE
 
     with TOP10_SCAN_LOCK:
         now = time.time()
-        if TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
+        if not force and TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
             return TOP10_CACHE
 
         wanted = {str(c.get("symbol") or "").upper() for c in coins}
@@ -603,7 +603,7 @@ def arbitrage_top_keyboard():
     ])
 
 
-async def show_arbitrage_top10(query):
+async def show_arbitrage_top10(query, force=False):
     try:
         await query.edit_message_text(
             "⏳ Сканирую ТОП-700 монет по публичным спотовым котировкам бирж. "
@@ -612,7 +612,8 @@ async def show_arbitrage_top10(query):
         coins = await get_coins()
         if not coins:
             raise RuntimeError("TOP-700 coin list is empty")
-        snapshot = await asyncio.to_thread(scan_top10_sync, coins)
+        snapshot = await asyncio.to_thread(scan_top10_sync, coins, force)
+        coin_names = {str(c.get('symbol') or '').upper(): c.get('name') for c in coins}
         lines = [
             "🏆 ТОП-10 СПОТОВЫХ АРБИТРАЖНЫХ РАЗНИЦ",
             f"Обновлено: {snapshot['timestamp']} (Киев)",
@@ -623,7 +624,7 @@ async def show_arbitrage_top10(query):
         if snapshot["rows"]:
             for index, item in enumerate(snapshot["rows"], 1):
                 lines.append(
-                    f"{index}. {item['base']} — Купить: {item['buy_exchange']} "
+                    f"{index}. {item['base']} ({coin_names.get(item['base'], 'название не уточнено')}) — Купить: {item['buy_exchange']} "
                     f"({item['buy_ask']:.8g} {item['quote']}) → "
                     f"Продать: {item['sell_exchange']} "
                     f"({item['sell_bid']:.8g} {item['quote']}) — "
@@ -832,7 +833,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     if q.data in ("arbtop", "arbtop:refresh"):
-        await show_arbitrage_top10(q)
+        await show_arbitrage_top10(q, force=(q.data == "arbtop:refresh"))
     elif q.data.startswith("top:"):
         await show_top(q, int(q.data.split(":")[1]))
     elif q.data == "search":

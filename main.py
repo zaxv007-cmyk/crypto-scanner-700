@@ -34,6 +34,8 @@ STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_cache = {}
 exchange_cache_lock = threading.Lock()
 exchange_locks = {}
+exchange_blocked_until = {}
+exchange_blocked_lock = threading.Lock()
 
 def load_coins_from_coingecko():
     result = []
@@ -124,6 +126,12 @@ def get_exchange(exchange_id):
 
 
 def _scan_one_exchange(exchange_id, base):
+    now = time.time()
+    with exchange_blocked_lock:
+        blocked_until = exchange_blocked_until.get(exchange_id, 0)
+    if blocked_until > now:
+        return None
+
     try:
         ex = get_exchange(exchange_id)
         # A single exchange client must not be used concurrently by multiple handlers.
@@ -145,8 +153,18 @@ def _scan_one_exchange(exchange_id, base):
                 return None
             return (exchange_id, found, float(price), ticker.get("percentage"))
     except Exception as exc:
-        # A failed exchange must not stop the remaining 37 checks.
-        log.warning("Exchange %s skipped for %s: %s", exchange_id, base, str(exc)[:220])
+        # Region blocks are stable; do not waste time retrying them for every coin.
+        message = str(exc)
+        lowered = message.lower()
+        cooldown = 0
+        if any(marker in lowered for marker in ("451", "403", "restricted area", "restricted location")):
+            cooldown = 6 * 60 * 60
+        elif "429" in lowered or "rate limit" in lowered:
+            cooldown = 60
+        if cooldown:
+            with exchange_blocked_lock:
+                exchange_blocked_until[exchange_id] = time.time() + cooldown
+        log.warning("Exchange %s skipped for %s: %s", exchange_id, base, message[:220])
         return None
 
 
@@ -290,7 +308,7 @@ async def coin_card(query, coin_id):
         f"Изменение за 24ч: {change_text}",
         f"Капитализация: ${coin.get('market_cap', 0):,}",
         "",
-        f"🏦 СПОТОВЫЕ цены бирж (проверяется {len(EXCHANGE_IDS)} бирж):"
+        f"🏦 СПОТОВЫЕ цены (котировки: {len(prices)} из {len(EXCHANGE_IDS)} бирж):"
     ]
     if prices:
         for ex, symbol, price, pct in sorted(prices, key=lambda x: x[2]):

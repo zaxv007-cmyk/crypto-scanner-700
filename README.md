@@ -2,25 +2,24 @@
 
 Free Telegram bot for browsing the top 700 cryptocurrencies and comparing public spot-market quotes.
 
-## What it does
-- Loads up to 700 coins by market capitalization from CoinGecko, with CoinPaprika fallback.
-- Lets users browse the list or search by ticker/name.
-- Scans public spot APIs without exchange API keys.
-- Compares best bid (sell) and best ask (buy) for matching USDT, USDC, or USD markets.
-- Displays the single largest positive cross-exchange spread found and the source quotes.
-- Uses a short in-memory cache and bounded concurrent requests to limit load on a free host.
+## Features
+- Top 700 coins by market capitalization via CoinGecko, with CoinPaprika fallback.
+- Public spot bid/ask comparison across 21 configured exchange adapters.
+- Finds the best positive cross-exchange spread for matching USDT, USDC, or USD quote markets.
+- No exchange API keys or paid market-data subscriptions.
+- Short in-memory cache and bounded concurrency for a free hosting tier.
 
-## Connected public market adapters
-Binance, Bybit, OKX, KuCoin, Gate.io, MEXC, Bitget, HTX, Coinbase Exchange, Kraken, Bitstamp, WhiteBIT, and Crypto.com Exchange.
+## Configured public exchange adapters
+Binance, Bybit, OKX, KuCoin, Gate.io, MEXC, Bitget, HTX, Coinbase Exchange, Kraken, Bitstamp, WhiteBIT, Crypto.com Exchange, BingX, Bitrue, Bitvavo, Bitfinex, Poloniex, Phemex, BitMart, CoinEx, and LBank.
 
-This is the current tested-in-code adapter list, not a claim that every exchange in the world is connected. More adapters can be added when an exchange offers a free public spot endpoint and its market format is supported. Availability from the hosting provider can vary by region; restricted endpoints are not bypassed.
+The bot only counts a venue as live when its public endpoint returns a valid bid and ask for the selected coin. This list is not every exchange in the world. Public API access and pair availability can vary by hosting region and time; regional restrictions are not bypassed.
 
 ## Important limitations
-- Only matching quote currencies are compared; USD, USDT, and USDC are not treated as interchangeable.
-- The current opportunity is based on the top bid/ask quote, not a full depth-weighted execution simulation.
-- Trading fees, order-book depth, slippage, withdrawal/network costs, and transfer time are not deducted. Displayed spread is gross, not guaranteed profit.
-- Practical arbitrage usually requires funds already available on both exchanges.
-- Public APIs may rate-limit, block hosting regions, or lack a particular coin pair.
+- Only identical quote currencies are compared. USD, USDT, and USDC are not assumed to be interchangeable.
+- The displayed spread uses top-of-book bid/ask, not a full depth-weighted execution simulation.
+- Trading fees, order-book depth, slippage, withdrawal/network costs, and transfer time are not deducted. The spread is gross, not guaranteed net profit.
+- Practical arbitrage generally requires funds already available on both exchanges.
+- Public endpoints may rate-limit, be unavailable from the host, or not list a particular pair.
 - Render Free may sleep when idle and does not guarantee uninterrupted 24/7 operation.
 
 ## Setup
@@ -33,4 +32,4 @@ This is the current tested-in-code adapter list, not a claim that every exchange
 - `/start` — start menu
 - `/top` — top 700 coins
 - `/search BTC` — search by symbol or name
-- `/help` — help
+- `/help` — usage help

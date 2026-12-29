@@ -33,11 +33,10 @@ EXCHANGE_IDS = [
 CCXT_EXCHANGE_IDS = [exchange_id for exchange_id in EXCHANGE_IDS if hasattr(ccxt, exchange_id)]
 UNSUPPORTED_EXCHANGE_IDS = [exchange_id for exchange_id in EXCHANGE_IDS if exchange_id not in CCXT_EXCHANGE_IDS]
 STABLE_QUOTES = ("USDT", "USDC", "USD")
-exchange_cache = {}
-exchange_cache_lock = threading.Lock()
-exchange_locks = {}
 exchange_blocked_until = {}
 exchange_blocked_lock = threading.Lock()
+market_scan_lock = threading.Lock()
+EXCHANGE_WORKERS = 2
 
 def load_coins_from_coingecko():
     result = []
@@ -112,21 +111,6 @@ def load_coins(force=False):
     log.info("Loaded %s coins from %s", len(COINS), source)
     return COINS
 
-def get_exchange(exchange_id):
-    # One reusable CCXT client per exchange keeps its rate limiter and market cache.
-    with exchange_cache_lock:
-        if exchange_id not in exchange_cache:
-            cls = getattr(ccxt, exchange_id, None)
-            if cls is None:
-                raise ValueError(f"Exchange is not available in this CCXT version: {exchange_id}")
-            exchange_cache[exchange_id] = cls({
-                "enableRateLimit": True,
-                "timeout": 7000,
-            })
-            exchange_locks[exchange_id] = threading.Lock()
-        return exchange_cache[exchange_id]
-
-
 def _scan_one_exchange(exchange_id, base):
     now = time.time()
     with exchange_blocked_lock:
@@ -134,28 +118,29 @@ def _scan_one_exchange(exchange_id, base):
     if blocked_until > now:
         return None
 
+    ex = None
     try:
-        ex = get_exchange(exchange_id)
-        # A single exchange client must not be used concurrently by multiple handlers.
-        with exchange_locks[exchange_id]:
-            if not ex.markets:
-                ex.load_markets()
-            found = None
-            for quote in STABLE_QUOTES:
-                symbol = f"{base}/{quote}"
-                market = ex.markets.get(symbol)
-                if market and market.get("spot") and market.get("active") is not False:
-                    found = symbol
-                    break
-            if not found:
-                return None
-            ticker = ex.fetch_ticker(found)
-            price = ticker.get("last")
-            if price is None:
-                return None
-            return (exchange_id, found, float(price), ticker.get("percentage"))
+        cls = getattr(ccxt, exchange_id, None)
+        if cls is None:
+            return None
+        # Do not retain exchange clients or their large market dictionaries in RAM.
+        ex = cls({"enableRateLimit": True, "timeout": 6000})
+        ex.load_markets()
+        found = None
+        for quote in STABLE_QUOTES:
+            symbol = f"{base}/{quote}"
+            market = ex.markets.get(symbol)
+            if market and market.get("spot") and market.get("active") is not False:
+                found = symbol
+                break
+        if not found:
+            return None
+        ticker = ex.fetch_ticker(found)
+        price = ticker.get("last")
+        if price is None:
+            return None
+        return (exchange_id, found, float(price), ticker.get("percentage"))
     except Exception as exc:
-        # Region blocks are stable; do not waste time retrying them for every coin.
         message = str(exc)
         lowered = message.lower()
         cooldown = 0
@@ -166,17 +151,32 @@ def _scan_one_exchange(exchange_id, base):
         if cooldown:
             with exchange_blocked_lock:
                 exchange_blocked_until[exchange_id] = time.time() + cooldown
-        log.warning("Exchange %s skipped for %s: %s", exchange_id, base, message[:220])
+        log.warning("Exchange %s skipped for %s: %s", exchange_id, base, message[:180])
         return None
+    finally:
+        if ex is not None:
+            try:
+                ex.close()
+            except Exception:
+                pass
+            try:
+                ex.markets = {}
+                ex.symbols = []
+                ex.currencies = {}
+            except Exception:
+                pass
+            del ex
 
 
 def market_prices(base):
-    # Check exchanges concurrently: a slow or blocked API no longer holds up the whole scan.
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), CCXT_EXCHANGE_IDS))
+    # Serialize scans and use only two temporary CCXT clients at once to stay within
+    # the memory budget of the free Render instance.
+    with market_scan_lock:
+        with ThreadPoolExecutor(max_workers=EXCHANGE_WORKERS) as pool:
+            results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), CCXT_EXCHANGE_IDS))
     rows = [row for row in results if row is not None]
-    log.info("Spot scan complete for %s: %s/%s exchanges returned a price",
-             base, len(rows), len(CCXT_EXCHANGE_IDS))
+    log.info("Spot scan complete for %s: %s/%s exchanges returned a price (workers=%s)",
+             base, len(rows), len(CCXT_EXCHANGE_IDS), EXCHANGE_WORKERS)
     return rows
 
 def fmt_price(value):

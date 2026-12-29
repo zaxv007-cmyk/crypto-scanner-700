@@ -37,6 +37,10 @@ exchange_blocked_until = {}
 exchange_blocked_lock = threading.Lock()
 market_scan_lock = threading.Lock()
 EXCHANGE_WORKERS = 2
+MARKET_SCAN_LIMIT = 8
+MARKET_CACHE_TTL = 60
+market_price_cache = {}
+market_rotation_index = 0
 
 def load_coins_from_coingecko():
     result = []
@@ -169,15 +173,41 @@ def _scan_one_exchange(exchange_id, base):
 
 
 def market_prices(base):
-    # Serialize scans and use only two temporary CCXT clients at once to stay within
-    # the memory budget of the free Render instance.
+    global market_rotation_index
+    now = time.time()
+    cached = market_price_cache.get(base)
+    if cached and now - cached[0] < MARKET_CACHE_TTL:
+        log.info("Using cached spot prices for %s (%ss old)", base, int(now-cached[0]))
+        return cached[1]
+
+    # Only a small rotating batch is checked per request. This keeps the free
+    # Render instance responsive while cycling through the configured venues.
     with market_scan_lock:
+        now = time.time()
+        cached = market_price_cache.get(base)
+        if cached and now - cached[0] < MARKET_CACHE_TTL:
+            return cached[1]
+
+        exchange_ids = CCXT_EXCHANGE_IDS
+        if not exchange_ids:
+            return []
+        count = min(MARKET_SCAN_LIMIT, len(exchange_ids))
+        start = market_rotation_index % len(exchange_ids)
+        selected = [exchange_ids[(start + offset) % len(exchange_ids)] for offset in range(count)]
+        market_rotation_index = (start + count) % len(exchange_ids)
+
         with ThreadPoolExecutor(max_workers=EXCHANGE_WORKERS) as pool:
-            results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), CCXT_EXCHANGE_IDS))
-    rows = [row for row in results if row is not None]
-    log.info("Spot scan complete for %s: %s/%s exchanges returned a price (workers=%s)",
-             base, len(rows), len(CCXT_EXCHANGE_IDS), EXCHANGE_WORKERS)
-    return rows
+            results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), selected))
+        rows = [row for row in results if row is not None]
+        log.info("Spot scan complete for %s: %s/%s checked this request; %s total supported, workers=%s",
+                 base, len(rows), len(selected), len(exchange_ids), EXCHANGE_WORKERS)
+        market_price_cache[base] = (time.time(), rows)
+        # Bound cache size so searches across many different tickers cannot grow RAM forever.
+        if len(market_price_cache) > 40:
+            oldest = sorted(market_price_cache, key=lambda key: market_price_cache[key][0])[:20]
+            for key in oldest:
+                market_price_cache.pop(key, None)
+        return rows
 
 def fmt_price(value):
     if value >= 1000:

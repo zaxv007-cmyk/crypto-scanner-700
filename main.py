@@ -1,0 +1,236 @@
+import os
+import time
+import logging
+import asyncio
+import requests
+import ccxt
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("crypto-scanner")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError("Set BOT_TOKEN in the hosting service environment variables.")
+
+CG_URL = "https://api.coingecko.com/api/v3/coins/markets"
+COINS = []
+COINS_AT = 0
+COIN_TTL = 300
+EXCHANGE_IDS = ["binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx", "kraken", "coinbase"]
+STABLE_QUOTES = ("USDT", "USDC", "USD")
+exchange_cache = {}
+
+def load_coins(force=False):
+    global COINS, COINS_AT
+    if COINS and not force and time.time() - COINS_AT < COIN_TTL:
+        return COINS
+    result = []
+    for page in range(1, 8):
+        response = requests.get(
+            CG_URL,
+            params={"vs_currency": "usd", "order": "market_cap_desc", "per_page": 100,
+                    "page": page, "sparkline": "false"},
+            timeout=20,
+            headers={"accept": "application/json", "user-agent": "crypto-scanner-700/1.0"}
+        )
+        response.raise_for_status()
+        batch = response.json()
+        if not batch:
+            break
+        result.extend(batch)
+        time.sleep(1.2)
+    COINS = result[:700]
+    COINS_AT = time.time()
+    return COINS
+
+def get_exchange(exchange_id):
+    if exchange_id not in exchange_cache:
+        cls = getattr(ccxt, exchange_id)
+        ex = cls({"enableRateLimit": True, "timeout": 12000})
+        exchange_cache[exchange_id] = ex
+    return exchange_cache[exchange_id]
+
+def market_prices(base):
+    rows = []
+    for exchange_id in EXCHANGE_IDS:
+        try:
+            ex = get_exchange(exchange_id)
+            if not ex.markets:
+                ex.load_markets()
+            found = None
+            for quote in STABLE_QUOTES:
+                symbol = f"{base}/{quote}"
+                market = ex.markets.get(symbol)
+                if market and market.get("spot") and market.get("active") is not False:
+                    found = symbol
+                    break
+            if not found:
+                continue
+            ticker = ex.fetch_ticker(found)
+            price = ticker.get("last")
+            if price is None:
+                continue
+            rows.append((exchange_id, found, float(price), ticker.get("percentage")))
+        except Exception as exc:
+            log.info("%s %s: %s", exchange_id, base, exc)
+    return rows
+
+def fmt_price(value):
+    if value >= 1000:
+        return f"${value:,.2f}"
+    if value >= 1:
+        return f"${value:.4f}"
+    return f"${value:.8f}".rstrip("0").rstrip(".")
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [[InlineKeyboardButton("📊 ТОП-700 монет", callback_data="top:0")],
+                [InlineKeyboardButton("🔎 Найти монету", callback_data="search")]]
+    await update.message.reply_text(
+        "Привет! Я сканер крипторынка. Показываю ТОП-700 монет и сравниваю СПОТОВЫЕ цены на биржах.\n\n"
+        "Команды: /top — список монет, /search BTC — поиск, /help — помощь.",
+        reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Как пользоваться:\n"
+        "• /top — открыть ТОП-700 по капитализации.\n"
+        "• Нажми на монету — бот проверит её спотовые пары на поддерживаемых биржах.\n"
+        "• /search BTC или отправь название/тикер — найти монету.\n\n"
+        "Цены обновляются при открытии карточки. Список монет кэшируется на 5 минут. "
+        "Сравниваются только котировки к USDT, USDC или USD; это информационный сканер, не финансовая рекомендация.")
+
+async def get_coins():
+    return await asyncio.to_thread(load_coins)
+
+def top_keyboard(coins, page):
+    start_i = page * 10
+    subset = coins[start_i:start_i + 10]
+    buttons = []
+    for c in subset:
+        label = f"{c['market_cap_rank']}. {c['symbol'].upper()} — {c['name']}"[:60]
+        buttons.append([InlineKeyboardButton(label, callback_data=f"coin:{c['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Назад", callback_data=f"top:{page-1}"))
+    if start_i + 10 < len(coins):
+        nav.append(InlineKeyboardButton("Далее ➡️", callback_data=f"top:{page+1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton("🔎 Поиск", callback_data="search")])
+    return InlineKeyboardMarkup(buttons)
+
+async def show_top(target, page=0):
+    try:
+        coins = await get_coins()
+        page = max(0, min(page, (len(coins)-1)//10))
+        text = f"📊 ТОП-{len(coins)} по рыночной капитализации\nСтраница {page+1} из {(len(coins)+9)//10}\nВыбери монету:"
+        await target.edit_message_text(text, reply_markup=top_keyboard(coins, page))
+    except Exception as exc:
+        log.exception("CoinGecko error")
+        msg = "Не удалось загрузить список монет. Возможно, CoinGecko временно ограничил запросы. Попробуй позже."
+        if hasattr(target, "edit_message_text"):
+            await target.edit_message_text(msg)
+        else:
+            await target.reply_text(msg)
+
+async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Загружаю ТОП-700…")
+    coins = await get_coins()
+    await update.message.reply_text(
+        f"ТОП-{len(coins)} по капитализации. Выбери монету:",
+        reply_markup=top_keyboard(coins, 0))
+
+async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = " ".join(context.args).strip()
+    if not query:
+        context.user_data["await_search"] = True
+        await update.message.reply_text("Напиши тикер или название монеты, например BTC или Ethereum.")
+        return
+    await do_search(update.message, query)
+
+async def do_search(message, query):
+    try:
+        coins = await get_coins()
+        q = query.lower().strip()
+        matches = [c for c in coins if c["symbol"].lower() == q or c["name"].lower() == q]
+        if not matches:
+            matches = [c for c in coins if q in c["symbol"].lower() or q in c["name"].lower()]
+        matches = matches[:10]
+        if not matches:
+            await message.reply_text("В ТОП-700 совпадений не найдено. Проверь написание тикера или названия.")
+            return
+        buttons = [[InlineKeyboardButton(f"{c['symbol'].upper()} — {c['name']}", callback_data=f"coin:{c['id']}")] for c in matches]
+        await message.reply_text("Результаты поиска:", reply_markup=InlineKeyboardMarkup(buttons))
+    except Exception:
+        log.exception("Search failed")
+        await message.reply_text("Не удалось выполнить поиск. Попробуй позже.")
+
+async def coin_card(query, coin_id):
+    coins = await get_coins()
+    coin = next((c for c in coins if c["id"] == coin_id), None)
+    if not coin:
+        return "Монета не найдена в текущем списке ТОП-700."
+    base = coin["symbol"].upper()
+    prices = await asyncio.to_thread(market_prices, base)
+    change = coin.get("price_change_percentage_24h")
+    change_text = "нет данных" if change is None else f"{change:+.2f}%"
+    lines = [
+        f"🪙 {coin['name']} ({base})",
+        f"Ранг: #{coin.get('market_cap_rank', '—')}",
+        f"CoinGecko: {fmt_price(float(coin['current_price']))}",
+        f"Изменение за 24ч: {change_text}",
+        f"Капитализация: ${coin.get('market_cap', 0):,}",
+        "",
+        "🏦 СПОТОВЫЕ цены бирж:"
+    ]
+    if prices:
+        for ex, symbol, price, pct in sorted(prices, key=lambda x: x[2]):
+            p = "—" if pct is None else f" | 24ч {pct:+.2f}%"
+            lines.append(f"• {ex}: {fmt_price(price)} ({symbol}){p}")
+        low, high = min(x[2] for x in prices), max(x[2] for x in prices)
+        spread = ((high / low) - 1) * 100 if low else 0
+        lines += ["", f"Разница между лучшей и худшей найденной ценой: {spread:.3f}%"]
+    else:
+        lines.append("Не удалось найти доступную активную спотовую пару к USDT/USDC/USD на проверяемых биржах.")
+    lines += ["", "Данные бирж могут обновляться с задержкой. Разница цен не учитывает комиссии, глубину стакана и проскальзывание."]
+    return "\n".join(lines)
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if q.data.startswith("top:"):
+        await show_top(q, int(q.data.split(":")[1]))
+    elif q.data == "search":
+        context.user_data["await_search"] = True
+        await q.message.reply_text("Напиши тикер или название монеты, например BTC или Ethereum.")
+    elif q.data.startswith("coin:"):
+        coin_id = q.data.split(":", 1)[1]
+        await q.edit_message_text("⏳ Проверяю актуальные спотовые цены на биржах…")
+        try:
+            result = await coin_card(q, coin_id)
+            await q.message.reply_text(result)
+        except Exception:
+            log.exception("Coin card failed")
+            await q.message.reply_text("Не удалось получить данные. Попробуй ещё раз позже.")
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.pop("await_search", False):
+        await do_search(update.message, update.message.text)
+    else:
+        await do_search(update.message, update.message.text)
+
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("top", top_cmd))
+    app.add_handler(CommandHandler("search", search_cmd))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    log.info("Bot is starting")
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()

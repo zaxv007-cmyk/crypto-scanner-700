@@ -230,6 +230,12 @@ def main():
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     log.info("Bot is starting")
+    # Python 3.14 no longer implicitly creates a main-thread event loop.
+    # Ensure one exists before python-telegram-bot starts polling.
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":

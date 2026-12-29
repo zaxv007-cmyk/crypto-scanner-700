@@ -115,99 +115,117 @@ def load_coins(force=False):
     log.info("Loaded %s coins from %s", len(COINS), source)
     return COINS
 
-def _scan_one_exchange(exchange_id, base):
-    now = time.time()
-    with exchange_blocked_lock:
-        blocked_until = exchange_blocked_until.get(exchange_id, 0)
-    if blocked_until > now:
-        return None
+# Lightweight public REST ticker adapters. Avoid loading huge CCXT market catalogs
+# on every Telegram button press (the main cause of slow scans and memory spikes).
+LIVE_REST_EXCHANGES = ["okx", "gateio", "mexc", "bitget", "htx", "coinbase"]
+LIVE_REST_TIMEOUT = 3.5
+market_scan_lock = threading.Lock()
+market_price_cache = {}
+MARKET_CACHE_TTL = 30
 
-    ex = None
-    try:
-        cls = getattr(ccxt, exchange_id, None)
-        if cls is None:
-            return None
-        # Do not retain exchange clients or their large market dictionaries in RAM.
-        ex = cls({"enableRateLimit": True, "timeout": 6000})
-        ex.load_markets()
-        found = None
-        for quote in STABLE_QUOTES:
-            symbol = f"{base}/{quote}"
-            market = ex.markets.get(symbol)
-            if market and market.get("spot") and market.get("active") is not False:
-                found = symbol
-                break
-        if not found:
-            return None
-        ticker = ex.fetch_ticker(found)
-        price = ticker.get("last")
-        if price is None:
-            return None
-        return (exchange_id, found, float(price), ticker.get("percentage"))
-    except Exception as exc:
-        message = str(exc)
-        lowered = message.lower()
-        cooldown = 0
-        if any(marker in lowered for marker in ("451", "403", "restricted area", "restricted location")):
-            cooldown = 6 * 60 * 60
-        elif "429" in lowered or "rate limit" in lowered:
-            cooldown = 60
-        if cooldown:
-            with exchange_blocked_lock:
-                exchange_blocked_until[exchange_id] = time.time() + cooldown
-        log.warning("Exchange %s skipped for %s: %s", exchange_id, base, message[:180])
-        return None
-    finally:
-        if ex is not None:
-            try:
-                ex.close()
-            except Exception:
-                pass
-            try:
-                ex.markets = {}
-                ex.symbols = []
-                ex.currencies = {}
-            except Exception:
-                pass
-            del ex
+
+def _rest_ticker(exchange_id, base):
+    headers = {"User-Agent": "crypto-scanner-700/1.0", "Accept": "application/json"}
+    for quote in ("USDT", "USDC", "USD"):
+        try:
+            if exchange_id == "okx":
+                inst = f"{base}-{quote}"
+                r = requests.get("https://www.okx.com/api/v5/market/ticker",
+                                 params={"instId": inst}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                data = r.json().get("data") or []
+                if data:
+                    row = data[0]
+                    price = float(row.get("last") or 0)
+                    open_price = float(row.get("open24h") or 0)
+                    pct = ((price / open_price) - 1) * 100 if open_price else None
+                    if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+            elif exchange_id == "gateio":
+                pair = f"{base}_{quote}"
+                r = requests.get("https://api.gateio.ws/api/v4/spot/tickers",
+                                 params={"currency_pair": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                data = r.json()
+                if data:
+                    row = data[0]
+                    price = float(row.get("last") or 0)
+                    pct = float(row["change_percentage"]) if row.get("change_percentage") else None
+                    if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+            elif exchange_id == "mexc":
+                pair = f"{base}{quote}"
+                r = requests.get("https://api.mexc.com/api/v3/ticker/24hr",
+                                 params={"symbol": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                row = r.json()
+                price = float(row.get("lastPrice") or 0)
+                pct = float(row["priceChangePercent"]) if row.get("priceChangePercent") else None
+                if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+            elif exchange_id == "bitget":
+                pair = f"{base}{quote}"
+                r = requests.get("https://api.bitget.com/api/v2/spot/market/tickers",
+                                 params={"symbol": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                data = r.json().get("data") or []
+                if data:
+                    row = data[0]
+                    price = float(row.get("lastPr") or 0)
+                    open_price = float(row.get("open") or 0)
+                    pct = ((price / open_price) - 1) * 100 if open_price else None
+                    if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+            elif exchange_id == "htx":
+                pair = f"{base}{quote}".lower()
+                r = requests.get("https://api.huobi.pro/market/detail/merged",
+                                 params={"symbol": pair}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                tick = (r.json().get("tick") or {})
+                price = float(tick.get("close") or 0)
+                open_price = float(tick.get("open") or 0)
+                pct = ((price / open_price) - 1) * 100 if open_price else None
+                if price > 0: return (exchange_id, f"{base}/{quote}", price, pct)
+            elif exchange_id == "coinbase":
+                pair = f"{base}-{quote}"
+                r = requests.get(f"https://api.exchange.coinbase.com/products/{pair}/ticker",
+                                 headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                row = r.json()
+                price = float(row.get("price") or 0)
+                if price > 0: return (exchange_id, f"{base}/{quote}", price, None)
+        except requests.RequestException as exc:
+            log.warning("REST exchange %s skipped for %s/%s: %s",
+                        exchange_id, base, quote, str(exc)[:140])
+            break
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            log.warning("REST exchange %s returned invalid ticker for %s/%s: %s",
+                        exchange_id, base, quote, str(exc)[:140])
+            break
+    return None
 
 
 def market_prices(base):
-    global market_rotation_index
     now = time.time()
     cached = market_price_cache.get(base)
     if cached and now - cached[0] < MARKET_CACHE_TTL:
-        log.info("Using cached spot prices for %s (%ss old)", base, int(now-cached[0]))
         return cached[1]
 
-    # Only a small rotating batch is checked per request. This keeps the free
-    # Render instance responsive while cycling through the configured venues.
     with market_scan_lock:
         now = time.time()
         cached = market_price_cache.get(base)
         if cached and now - cached[0] < MARKET_CACHE_TTL:
             return cached[1]
-
-        exchange_ids = CCXT_EXCHANGE_IDS
-        if not exchange_ids:
-            return []
-        count = min(MARKET_SCAN_LIMIT, len(exchange_ids))
-        start = market_rotation_index % len(exchange_ids)
-        selected = [exchange_ids[(start + offset) % len(exchange_ids)] for offset in range(count)]
-        market_rotation_index = (start + count) % len(exchange_ids)
-
-        with ThreadPoolExecutor(max_workers=EXCHANGE_WORKERS) as pool:
-            results = list(pool.map(lambda exchange_id: _scan_one_exchange(exchange_id, base), selected))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(lambda ex: _rest_ticker(ex, base), LIVE_REST_EXCHANGES))
         rows = [row for row in results if row is not None]
-        log.info("Spot scan complete for %s: %s/%s checked this request; %s total supported, workers=%s",
-                 base, len(rows), len(selected), len(exchange_ids), EXCHANGE_WORKERS)
         market_price_cache[base] = (time.time(), rows)
-        # Bound cache size so searches across many different tickers cannot grow RAM forever.
         if len(market_price_cache) > 40:
             oldest = sorted(market_price_cache, key=lambda key: market_price_cache[key][0])[:20]
             for key in oldest:
                 market_price_cache.pop(key, None)
+        log.info("REST spot scan complete for %s: %s/%s live endpoints responded",
+                 base, len(rows), len(LIVE_REST_EXCHANGES))
         return rows
+
 
 def fmt_price(value):
     if value >= 1000:
@@ -340,7 +358,7 @@ async def coin_card(query, coin_id):
         f"Изменение за 24ч: {change_text}",
         f"Капитализация: ${coin.get('market_cap', 0):,}",
         "",
-        f"🏦 СПОТОВЫЕ цены (котировки: {len(prices)} из {len(CCXT_EXCHANGE_IDS)} доступных в CCXT; в списке {len(EXCHANGE_IDS)}):"
+        f"🏦 СПОТОВЫЕ цены: {len(prices)} из {len(LIVE_REST_EXCHANGES)} API ответили (в реестре {len(EXCHANGE_IDS)} бирж):"
     ]
     if prices:
         for ex, symbol, price, pct in sorted(prices, key=lambda x: x[2]):
@@ -351,7 +369,7 @@ async def coin_card(query, coin_id):
         lines += ["", f"Разница между лучшей и худшей найденной ценой: {spread:.3f}%"]
     else:
         lines.append("Сейчас ни одна проверяемая биржа не вернула котировку. Возможны временные ошибки API или региональные ограничения.")
-    lines += ["", "Проверяются публичные спотовые API. Региональные ограничения хостинга нельзя снять настройкой бота.", "Данные могут задерживаться. Разница цен не учитывает комиссии, глубину стакана и проскальзывание."]
+    lines += ["", "Проверяются публичные REST API выбранных бирж. Остальные площадки пока не включены в быстрый режим сканирования.", "Данные могут задерживаться. Разница цен не учитывает комиссии, глубину стакана и проскальзывание."]
     return "\n".join(lines)
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):

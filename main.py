@@ -3,6 +3,9 @@ import time
 import logging
 import asyncio
 import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import ccxt
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -119,6 +122,10 @@ LIVE_REST_TIMEOUT = 3.5
 market_scan_lock = threading.Lock()
 market_price_cache = {}
 MARKET_CACHE_TTL = 15
+TOP10_CACHE = None
+TOP10_CACHE_AT = 0
+TOP10_CACHE_TTL = 60
+TOP10_SCAN_LOCK = threading.Lock()
 
 
 def _rest_ticker(exchange_id, base):
@@ -469,11 +476,192 @@ def fmt_price(value):
         return f"${value:.4f}"
     return f"${value:.8f}".rstrip("0").rstrip(".")
 
+
+def _fetch_exchange_bulk(exchange_id, wanted_bases):
+    """Fetch one public bulk spot-ticker snapshot from an exchange via CCXT."""
+    exchange_class = getattr(ccxt, exchange_id, None)
+    if exchange_class is None:
+        return exchange_id, []
+    client = None
+    try:
+        client = exchange_class({
+            "enableRateLimit": True,
+            "timeout": 12000,
+            "options": {"defaultType": "spot"},
+        })
+        client.load_markets()
+        tickers = client.fetch_tickers()
+        found = []
+        for symbol, ticker in (tickers or {}).items():
+            market = client.markets.get(symbol) or {}
+            if not market or not market.get("spot") or market.get("active") is False:
+                continue
+            base = str(market.get("base") or "").upper()
+            quote = str(market.get("quote") or "").upper()
+            if base not in wanted_bases or quote not in STABLE_QUOTES:
+                continue
+            try:
+                bid = float(ticker.get("bid") or 0)
+                ask = float(ticker.get("ask") or 0)
+            except (TypeError, ValueError):
+                continue
+            if bid > 0 and ask > 0 and ask >= bid:
+                found.append((base, quote, exchange_id, bid, ask))
+        return exchange_id, found
+    except Exception as exc:
+        log.warning("Bulk ticker scan failed on %s: %s", exchange_id, str(exc)[:160])
+        return exchange_id, []
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def scan_top10_sync(coins):
+    """Scan the TOP-700 with one bulk ticker request per exchange, not per coin."""
+    global TOP10_CACHE, TOP10_CACHE_AT
+    now = time.time()
+    if TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
+        return TOP10_CACHE
+
+    with TOP10_SCAN_LOCK:
+        now = time.time()
+        if TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
+            return TOP10_CACHE
+
+        wanted = {str(c.get("symbol") or "").upper() for c in coins}
+        wanted.discard("")
+        all_quotes = []
+        successful = 0
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
+                       for exchange in LIVE_REST_EXCHANGES]
+            for future in futures:
+                exchange, rows = future.result()
+                if rows:
+                    successful += 1
+                    all_quotes.extend(rows)
+
+        # Group only identical base/quote markets; USD, USDT and USDC are never mixed.
+        grouped = {}
+        for base, quote, exchange, bid, ask in all_quotes:
+            grouped.setdefault((base, quote), []).append((exchange, bid, ask))
+
+        ranked = []
+        for (base, quote), quotes in grouped.items():
+            if len(quotes) < 2:
+                continue
+            buy = min(quotes, key=lambda item: item[2])
+            sell = max(quotes, key=lambda item: item[1])
+            if buy[0] == sell[0] or buy[2] <= 0:
+                continue
+            spread = (sell[1] / buy[2] - 1) * 100
+            if spread > 0:
+                ranked.append({
+                    "base": base, "quote": quote, "buy_exchange": buy[0],
+                    "buy_ask": buy[2], "sell_exchange": sell[0],
+                    "sell_bid": sell[1], "spread": spread,
+                })
+
+        # A ticker can appear under multiple stablecoin quotes; keep the best valid route per coin.
+        best_by_coin = {}
+        for item in ranked:
+            current = best_by_coin.get(item["base"])
+            if current is None or item["spread"] > current["spread"]:
+                best_by_coin[item["base"]] = item
+        result = sorted(best_by_coin.values(), key=lambda item: item["spread"], reverse=True)[:10]
+        snapshot = {
+            "rows": result,
+            "successful_exchanges": successful,
+            "total_exchanges": len(LIVE_REST_EXCHANGES),
+            "matched_markets": len(all_quotes),
+            "timestamp": datetime.now(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M:%S"),
+            "coin_count": len(coins),
+        }
+        TOP10_CACHE = snapshot
+        TOP10_CACHE_AT = time.time()
+        log.info("TOP-700 bulk scan: %s/%s exchanges returned %s matching spot markets; TOP10=%s",
+                 successful, len(LIVE_REST_EXCHANGES), len(all_quotes), len(result))
+        return snapshot
+
+
+def fmt_arbitrage_price(value):
+    if value >= 1000:
+        return f"{value:,.4f}".rstrip("0").rstrip(".")
+    if value >= 1:
+        return f"{value:.6f}".rstrip("0").rstrip(".")
+    return f"{value:.10f}".rstrip("0").rstrip(".")
+
+
+def arbitrage_top_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Обновить ТОП-10", callback_data="arbtop:refresh")],
+        [InlineKeyboardButton("📊 ТОП-700 монет", callback_data="top:0")],
+        [InlineKeyboardButton("🔎 Поиск монеты", callback_data="search")],
+    ])
+
+
+async def show_arbitrage_top10(query):
+    try:
+        await query.edit_message_text(
+            "⏳ Сканирую ТОП-700 монет по публичным спотовым котировкам бирж. "
+            "Это может занять до минуты…"
+        )
+        coins = await get_coins()
+        if not coins:
+            raise RuntimeError("TOP-700 coin list is empty")
+        snapshot = await asyncio.to_thread(scan_top10_sync, coins)
+        lines = [
+            "🏆 ТОП-10 СПОТОВЫХ АРБИТРАЖНЫХ РАЗНИЦ",
+            f"Обновлено: {snapshot['timestamp']} (Киев)",
+            f"Монет в сканировании: {snapshot['coin_count']} | "
+            f"Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']}",
+            "",
+        ]
+        if snapshot["rows"]:
+            for index, item in enumerate(snapshot["rows"], 1):
+                lines.append(
+                    f"{index}. {item['base']} — Купить: {item['buy_exchange']} "
+                    f"({item['buy_ask']:.8g} {item['quote']}) → "
+                    f"Продать: {item['sell_exchange']} "
+                    f"({item['sell_bid']:.8g} {item['quote']}) — "
+                    f"+{item['spread']:.3f}%"
+                )
+        else:
+            lines.append("Пока не найдено положительных разниц между доступными биржами.")
+        lines += [
+            "",
+            "⚠️ Показан валовый спред по лучшим Bid/Ask, без комиссий, глубины стакана и проскальзывания.",
+            "Сканируются публичные спотовые тикеры; недоступные из региона/API биржи в результат не попадут.",
+        ]
+        await query.edit_message_text(
+            "\n".join(lines),
+            reply_markup=arbitrage_top_keyboard(),
+            disable_web_page_preview=True,
+        )
+    except BadRequest as exc:
+        if "Message is not modified" not in str(exc):
+            log.exception("Could not display arbitrage TOP-10")
+            await query.message.reply_text("Не удалось показать ТОП-10. Попробуй обновить ещё раз.")
+    except Exception:
+        log.exception("Arbitrage TOP-10 scan failed")
+        try:
+            await query.edit_message_text(
+                "Не удалось выполнить сканирование ТОП-10. Проверь логи Render и попробуй ещё раз.",
+                reply_markup=arbitrage_top_keyboard(),
+            )
+        except Exception:
+            await query.message.reply_text("Не удалось выполнить сканирование ТОП-10. Попробуй позже.")
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [[InlineKeyboardButton("📊 ТОП-700 монет", callback_data="top:0")],
+    keyboard = [[InlineKeyboardButton("🏆 ТОП-10 арбитражных разниц", callback_data="arbtop")],
+                [InlineKeyboardButton("📊 ТОП-700 монет", callback_data="top:0")],
                 [InlineKeyboardButton("🔎 Найти монету", callback_data="search")]]
     await update.message.reply_text(
         "Привет! Я сканер крипторынка. Показываю ТОП-700 монет и сравниваю СПОТОВЫЕ цены на биржах.\n\n"
+        "Нажми «ТОП-10», чтобы найти крупнейшие спотовые разницы между биржами.\n\n"
         "Команды: /top — список монет, /search BTC — поиск, /help — помощь.",
         reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -481,6 +669,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Как пользоваться:\n"
         "• /top — открыть ТОП-700 по капитализации.\n"
+        "• «ТОП-10 арбитражных разниц» — сканирование всех 700 тикеров через публичные биржевые ленты.\n"
         "• Нажми на монету — бот проверит её спотовые пары на поддерживаемых биржах.\n"
         "• /search BTC или отправь название/тикер — найти монету.\n\n"
         "Цены обновляются при открытии карточки. Список монет кэшируется на 5 минут. "
@@ -642,7 +831,9 @@ async def coin_card(query, coin_id):
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    if q.data.startswith("top:"):
+    if q.data in ("arbtop", "arbtop:refresh"):
+        await show_arbitrage_top10(q)
+    elif q.data.startswith("top:"):
         await show_top(q, int(q.data.split(":")[1]))
     elif q.data == "search":
         context.user_data["await_search"] = True

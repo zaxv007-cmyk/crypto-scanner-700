@@ -6,7 +6,7 @@ import threading
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import ccxt
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
@@ -487,7 +487,7 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
     try:
         client = exchange_class({
             "enableRateLimit": True,
-            "timeout": 12000,
+            "timeout": 7000,
             "options": {"defaultType": "spot"},
         })
         client.load_markets()
@@ -532,26 +532,46 @@ def scan_top10_sync(coins, force=False):
         if not force and TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
             return TOP10_CACHE
 
-        wanted = {
-            str(c.get("symbol") or "").upper()
+        eligible_coins = {
+            str(c.get("symbol") or "").upper(): c
             for c in coins
-            if float(c.get("market_cap") or 0) >= MIN_MARKET_CAP_USD
+            if str(c.get("symbol") or "").strip()
+            and float(c.get("market_cap") or 0) >= MIN_MARKET_CAP_USD
+            and float(c.get("current_price") or 0) > 0
         }
-        wanted.discard("")
+        wanted = set(eligible_coins)
         all_quotes = []
         successful = 0
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        # Collect completed exchanges immediately instead of waiting in submission order.
+        with ThreadPoolExecutor(max_workers=11) as pool:
             futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
                        for exchange in LIVE_REST_EXCHANGES]
-            for future in futures:
-                exchange, rows = future.result()
-                if rows:
-                    successful += 1
-                    all_quotes.extend(rows)
+            for future in as_completed(futures):
+                try:
+                    exchange, rows = future.result()
+                    if rows:
+                        successful += 1
+                        all_quotes.extend(rows)
+                except Exception as exc:
+                    log.warning("Exchange scan task failed: %s", str(exc)[:120])
 
-        # Group only identical base/quote markets; USD, USDT and USDC are never mixed.
+        # Same ticker does not always mean the same asset. Reject quotes that
+        # differ materially from the TOP-700 reference price before comparing venues.
+        # USD, USDT and USDC are kept separate and never mixed.
         grouped = {}
         for base, quote, exchange, bid, ask in all_quotes:
+            coin = eligible_coins.get(base) or {}
+            reference = float(coin.get("current_price") or 0)
+            if reference <= 0 or bid <= 0 or ask <= 0 or ask < bid:
+                continue
+            bid_deviation = abs(bid / reference - 1)
+            ask_deviation = abs(ask / reference - 1)
+            if bid_deviation > 0.10 or ask_deviation > 0.10:
+                log.info(
+                    "Rejected suspicious ticker mapping %s %s on %s: bid %.10g ask %.10g reference %.10g",
+                    base, quote, exchange, bid, ask, reference
+                )
+                continue
             grouped.setdefault((base, quote), []).append((exchange, bid, ask))
 
         ranked = []
@@ -563,7 +583,7 @@ def scan_top10_sync(coins, force=False):
             if buy[0] == sell[0] or buy[2] <= 0:
                 continue
             spread = (sell[1] / buy[2] - 1) * 100
-            if spread > 0:
+            if 0.05 <= spread <= 15.0:
                 ranked.append({
                     "base": base, "quote": quote, "buy_exchange": buy[0],
                     "buy_ask": buy[2], "sell_exchange": sell[0],
@@ -630,9 +650,9 @@ async def show_arbitrage_top10(query, force=False):
             for index, item in enumerate(snapshot["rows"], 1):
                 lines.append(
                     f"{index}. {item['base']} ({coin_names.get(item['base'], 'название не уточнено')}) — Купить: {item['buy_exchange']} "
-                    f"({item['buy_ask']:.8g} {item['quote']}) → "
+                    f"({fmt_arbitrage_price(item['buy_ask'])} {item['quote']}) → "
                     f"Продать: {item['sell_exchange']} "
-                    f"({item['sell_bid']:.8g} {item['quote']}) — "
+                    f"({fmt_arbitrage_price(item['sell_bid'])} {item['quote']}) — "
                     f"+{item['spread']:.3f}%"
                 )
         else:

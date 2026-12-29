@@ -18,7 +18,14 @@ CG_URL = "https://api.coingecko.com/api/v3/coins/markets"
 COINS = []
 COINS_AT = 0
 COIN_TTL = 300
-EXCHANGE_IDS = ["binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx", "kraken", "coinbase"]
+EXCHANGE_IDS = [
+    "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx",
+    "kraken", "coinbase", "cryptocom", "bitstamp", "gemini", "bitfinex",
+    "poloniex", "bitmart", "bingx", "whitebit", "coinex", "ascendex",
+    "lbank", "xt", "phemex", "woo", "hashkey", "toobit", "bitrue",
+    "biconomy", "bitvavo", "bitpanda", "exmo", "cex", "btcmarkets",
+    "independentreserve", "upbit", "bithumb", "bitbank", "bitflyer",
+]
 STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_cache = {}
 
@@ -123,7 +130,7 @@ def market_prices(base):
                 continue
             rows.append((exchange_id, found, float(price), ticker.get("percentage")))
         except Exception as exc:
-            log.info("%s %s: %s", exchange_id, base, exc)
+            log.warning("Exchange %s skipped for %s: %s", exchange_id, base, exc)
     return rows
 
 def fmt_price(value):

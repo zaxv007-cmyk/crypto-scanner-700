@@ -112,6 +112,8 @@ def load_coins(force=False):
 LIVE_REST_EXCHANGES = [
     "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget",
     "htx", "coinbase", "kraken", "bitstamp", "whitebit", "cryptocom",
+    "bingx", "bitrue", "bitvavo", "bitfinex", "poloniex",
+    "phemex", "bitmart", "coinex", "lbank",
 ]
 LIVE_REST_TIMEOUT = 3.5
 market_scan_lock = threading.Lock()
@@ -237,6 +239,80 @@ def _rest_ticker(exchange_id, base):
                 if not rows:
                     continue
                 bid, ask = float(rows[0].get("b") or 0), float(rows[0].get("k") or 0)
+            elif exchange_id == "bingx":
+                r = requests.get("https://open-api.bingx.com/openApi/spot/v1/ticker/bookTicker",
+                                 params={"symbol": f"{base}-{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                payload = r.json()
+                row = payload.get("data") or {}
+                if isinstance(row, list):
+                    row = row[0] if row else {}
+                bid, ask = float(row.get("bidPrice") or 0), float(row.get("askPrice") or 0)
+            elif exchange_id == "bitrue":
+                r = requests.get("https://www.bitrue.com/api/v1/ticker/bookTicker",
+                                 params={"symbol": f"{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                row = r.json()
+                bid, ask = float(row.get("bidPrice") or 0), float(row.get("askPrice") or 0)
+            elif exchange_id == "bitvavo":
+                r = requests.get(f"https://api.bitvavo.com/v2/{base}-{quote}/book",
+                                 params={"depth": 1}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                row = r.json()
+                bid = float((row.get("bids") or [[0]])[0][0])
+                ask = float((row.get("asks") or [[0]])[0][0])
+            elif exchange_id == "bitfinex":
+                pair = f"t{base}:{quote}" if quote != "USD" else f"t{base}USD"
+                r = requests.get(f"https://api-pub.bitfinex.com/v2/ticker/{pair}",
+                                 headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                row = r.json()
+                bid, ask = float(row[0]), float(row[2])
+            elif exchange_id == "poloniex":
+                r = requests.get(f"https://api.poloniex.com/markets/{base}_{quote}/orderBook",
+                                 params={"limit": 1}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                row = r.json()
+                bid = float((row.get(" bids") or row.get("bids") or [[0]])[0][0])
+                ask = float((row.get("asks") or [[0]])[0][0])
+            elif exchange_id == "phemex":
+                r = requests.get("https://api.phemex.com/md/v2/orderbook",
+                                 params={"symbol": f"s{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                row = (r.json().get("result") or {})
+                book = row.get("book") or row
+                bid = float((book.get("bids") or [[0]])[0][0])
+                ask = float((book.get("asks") or [[0]])[0][0])
+            elif exchange_id == "bitmart":
+                r = requests.get("https://api-cloud.bitmart.com/spot/quotation/v3/books",
+                                 params={"symbol": f"{base}_{quote}", "limit": 1},
+                                 headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                row = r.json().get("data") or {}
+                bid = float((row.get("bids") or [[0]])[0][0])
+                ask = float((row.get("asks") or [[0]])[0][0])
+            elif exchange_id == "coinex":
+                r = requests.get("https://api.coinex.com/v2/spot/depth",
+                                 params={"market": f"{base}{quote}", "limit": 1, "interval": "0"},
+                                 headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                row = (r.json().get("data") or {}).get("depth") or {}
+                bid = float((row.get("bids") or [[0]])[0][0])
+                ask = float((row.get("asks") or [[0]])[0][0])
+            elif exchange_id == "lbank":
+                r = requests.get("https://api.lbkex.com/v2/depth.do",
+                                 params={"symbol": f"{base.lower()}_{quote.lower()}", "size": 1},
+                                 headers=headers, timeout=LIVE_REST_TIMEOUT)
+                r.raise_for_status()
+                row = (r.json().get("data") or {})
+                bid = float((row.get("bids") or [[0]])[0][0])
+                ask = float((row.get("asks") or [[0]])[0][0])
             if bid > 0 and ask > 0 and ask >= bid:
                 return (exchange_id, symbol, bid, ask, quote)
         except requests.RequestException as exc:
@@ -258,7 +334,7 @@ def market_prices(base):
         cached = market_price_cache.get(base)
         if cached and now - cached[0] < MARKET_CACHE_TTL:
             return cached[1]
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             results = list(pool.map(lambda exchange: _rest_ticker(exchange, base), LIVE_REST_EXCHANGES))
         rows = [row for row in results if row is not None]
         market_price_cache[base] = (time.time(), rows)

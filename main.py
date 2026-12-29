@@ -5,6 +5,7 @@ import asyncio
 import requests
 import ccxt
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -182,23 +183,48 @@ def top_keyboard(coins, page):
 async def show_top(target, page=0):
     try:
         coins = await get_coins()
+        if not coins:
+            raise RuntimeError("Coin providers returned an empty coin list")
         page = max(0, min(page, (len(coins)-1)//10))
-        text = f"📊 ТОП-{len(coins)} по рыночной капитализации\nСтраница {page+1} из {(len(coins)+9)//10}\nВыбери монету:"
-        await target.edit_message_text(text, reply_markup=top_keyboard(coins, page))
-    except Exception as exc:
-        log.exception("CoinGecko error")
-        msg = "Не удалось загрузить список монет. Возможно, CoinGecko временно ограничил запросы. Попробуй позже."
-        if hasattr(target, "edit_message_text"):
-            await target.edit_message_text(msg)
-        else:
+        message_text = (
+            f"📊 ТОП-{len(coins)} по рыночной капитализации\n"
+            f"Страница {page+1} из {(len(coins)+9)//10}\n"
+            "Выбери монету:"
+        )
+        await target.edit_message_text(
+            message_text,
+            reply_markup=top_keyboard(coins, page)
+        )
+    except BadRequest as exc:
+        # Telegram returns this when a user taps the already-selected page.
+        if "Message is not modified" in str(exc):
+            log.debug("TOP page is already displayed; no edit needed")
+            return
+        log.exception("Telegram rejected TOP message edit")
+        if hasattr(target, "message") and target.message:
+            await target.message.reply_text("Не удалось обновить список. Попробуй нажать ещё раз.")
+    except Exception:
+        log.exception("TOP list loading failed")
+        msg = "Не удалось загрузить список монет. Источники данных временно недоступны — попробуй ещё раз позже."
+        if hasattr(target, "message") and target.message:
+            await target.message.reply_text(msg)
+        elif hasattr(target, "reply_text"):
             await target.reply_text(msg)
 
 async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Загружаю ТОП-700…")
-    coins = await get_coins()
-    await update.message.reply_text(
-        f"ТОП-{len(coins)} по капитализации. Выбери монету:",
-        reply_markup=top_keyboard(coins, 0))
+    status = await update.message.reply_text("Загружаю список монет…")
+    try:
+        coins = await get_coins()
+        await status.edit_text(
+            f"ТОП-{len(coins)} по капитализации. Выбери монету:",
+            reply_markup=top_keyboard(coins, 0)
+        )
+    except BadRequest as exc:
+        if "Message is not modified" not in str(exc):
+            log.exception("Could not update TOP command response")
+    except Exception:
+        log.exception("TOP command failed")
+        await status.edit_text("Не удалось загрузить монеты. Попробуй ещё раз немного позже.")
 
 async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = " ".join(context.args).strip()

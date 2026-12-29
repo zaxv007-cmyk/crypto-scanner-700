@@ -18,6 +18,7 @@ CG_URL = "https://api.coingecko.com/api/v3/coins/markets"
 COINS = []
 COINS_AT = 0
 COIN_TTL = 300
+COIN_SOURCE = "не загружен"
 EXCHANGE_IDS = [
     "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx",
     "kraken", "coinbase", "cryptocom", "bitstamp", "gemini", "bitfinex",
@@ -76,7 +77,7 @@ def load_coins_from_coinpaprika():
 
 
 def load_coins(force=False):
-    global COINS, COINS_AT
+    global COINS, COINS_AT, COIN_SOURCE
     if COINS and not force and time.time() - COINS_AT < COIN_TTL:
         return COINS
 
@@ -98,6 +99,7 @@ def load_coins(force=False):
 
     COINS = result[:700]
     COINS_AT = time.time()
+    COIN_SOURCE = source
     log.info("Loaded %s coins from %s", len(COINS), source)
     return COINS
 
@@ -239,7 +241,7 @@ async def coin_card(query, coin_id):
         f"Изменение за 24ч: {change_text}",
         f"Капитализация: ${coin.get('market_cap', 0):,}",
         "",
-        "🏦 СПОТОВЫЕ цены бирж:"
+        f"🏦 СПОТОВЫЕ цены бирж (проверяется {len(EXCHANGE_IDS)} бирж):"
     ]
     if prices:
         for ex, symbol, price, pct in sorted(prices, key=lambda x: x[2]):
@@ -249,8 +251,8 @@ async def coin_card(query, coin_id):
         spread = ((high / low) - 1) * 100 if low else 0
         lines += ["", f"Разница между лучшей и худшей найденной ценой: {spread:.3f}%"]
     else:
-        lines.append("Не удалось найти доступную активную спотовую пару к USDT/USDC/USD на проверяемых биржах.")
-    lines += ["", "Данные бирж могут обновляться с задержкой. Разница цен не учитывает комиссии, глубину стакана и проскальзывание."]
+        lines.append("Сейчас ни одна проверяемая биржа не вернула котировку. Возможны временные ошибки API или региональные ограничения.")
+    lines += ["", "Проверяются публичные спотовые API. Региональные ограничения хостинга нельзя снять настройкой бота.", "Данные могут задерживаться. Разница цен не учитывает комиссии, глубину стакана и проскальзывание."]
     return "\n".join(lines)
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):

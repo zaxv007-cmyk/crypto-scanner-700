@@ -139,11 +139,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json()
                 bid, ask = float(row.get("bidPrice") or 0), float(row.get("askPrice") or 0)
@@ -158,11 +153,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 rows = (r.json().get("result") or {}).get("list") or []
                 if not rows:
@@ -171,11 +161,6 @@ def _rest_ticker(exchange_id, base):
             elif exchange_id == "okx":
                 r = requests.get("https://www.okx.com/api/v5/market/ticker",
                                  params={"instId": f"{base}-{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -196,22 +181,12 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json().get("data") or {}
                 bid, ask = float(row.get("bestBid") or 0), float(row.get("bestAsk") or 0)
             elif exchange_id == "gateio":
                 r = requests.get("https://api.gateio.ws/api/v4/spot/tickers",
                                  params={"currency_pair": f"{base}_{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -232,22 +207,12 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json()
                 bid, ask = float(row.get("bidPrice") or 0), float(row.get("askPrice") or 0)
             elif exchange_id == "bitget":
                 r = requests.get("https://api.bitget.com/api/v2/spot/market/tickers",
                                  params={"symbol": f"{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -266,11 +231,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 tick = r.json().get("tick") or {}
                 bid, ask = float((tick.get("bid") or [0])[0]), float((tick.get("ask") or [0])[0])
@@ -284,11 +244,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json()
                 bid, ask = float(row.get("bid") or 0), float(row.get("ask") or 0)
@@ -297,11 +252,6 @@ def _rest_ticker(exchange_id, base):
                                  params={"pair": f"{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
                 if r.status_code == 400:
                     continue
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -324,11 +274,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 data = r.json()
                 bid = float((data.get("bids") or [[0]])[0][0])
@@ -338,11 +283,6 @@ def _rest_ticker(exchange_id, base):
                                  params={"market": f"{base}_{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
                 if r.status_code == 404:
                     continue
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -359,11 +299,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 rows = (r.json().get("result") or {}).get("data") or []
                 if not rows:
@@ -372,11 +307,6 @@ def _rest_ticker(exchange_id, base):
             elif exchange_id == "bingx":
                 r = requests.get("https://open-api.bingx.com/openApi/spot/v1/ticker/bookTicker",
                                  params={"symbol": f"{base}-{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -396,11 +326,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json()
                 bid, ask = float(row.get("bidPrice") or 0), float(row.get("askPrice") or 0)
@@ -409,11 +334,6 @@ def _rest_ticker(exchange_id, base):
                                  params={"depth": 1}, headers=headers, timeout=LIVE_REST_TIMEOUT)
                 if r.status_code == 404:
                     continue
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -434,11 +354,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json()
                 bid, ask = float(row[0]), float(row[2])
@@ -452,11 +367,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json()
                 bid = float((row.get(" bids") or row.get("bids") or [[0]])[0][0])
@@ -464,11 +374,6 @@ def _rest_ticker(exchange_id, base):
             elif exchange_id == "phemex":
                 r = requests.get("https://api.phemex.com/md/v2/orderbook",
                                  params={"symbol": f"s{base}{quote}"}, headers=headers, timeout=LIVE_REST_TIMEOUT)
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):
@@ -488,11 +393,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = r.json().get("data") or {}
                 bid = float((row.get("bids") or [[0]])[0][0])
@@ -506,11 +406,6 @@ def _rest_ticker(exchange_id, base):
                 if r.status_code in (403, 451):
                     log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
                     return None
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 r.raise_for_status()
                 row = (r.json().get("data") or {}).get("depth") or {}
                 bid = float((row.get("bids") or [[0]])[0][0])
@@ -519,11 +414,6 @@ def _rest_ticker(exchange_id, base):
                 r = requests.get("https://api.lbkex.com/v2/depth.do",
                                  params={"symbol": f"{base.lower()}_{quote.lower()}", "size": 1},
                                  headers=headers, timeout=LIVE_REST_TIMEOUT)
-                if r.status_code in (400, 404, 422):
-                    continue
-                if r.status_code in (403, 451):
-                    log.warning("Exchange %s blocked for %s/%s (HTTP %s)", exchange_id, base, quote, r.status_code)
-                    return None
                 if r.status_code in (400, 404, 422):
                     continue
                 if r.status_code in (403, 451):

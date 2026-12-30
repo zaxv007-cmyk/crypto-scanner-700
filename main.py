@@ -484,7 +484,8 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
     try:
         client = exchange_class({
             "enableRateLimit": True,
-            "timeout": 10000,
+            "timeout": 5000,
+            "maxRetriesOnFailure": 0,
             "options": {"defaultType": "spot"},
         })
         client.load_markets()
@@ -547,24 +548,32 @@ def scan_top10_sync(coins, force=False):
         wanted = set(eligible_coins)
         all_quotes = []
         successful = 0
-        # Query every configured exchange in parallel. Do not discard a venue
-        # just because it responds more slowly than the others.
+        # Never let a slow or region-blocked exchange hold the user's scan hostage.
+        # Each venue gets short HTTP timeouts; return partial results after a hard deadline.
         scan_started = time.monotonic()
-        # Keep concurrency bounded to avoid overwhelming free hosting and public APIs.
-        # Every discovered exchange is still processed; none is dropped by a global deadline.
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
-                       for exchange in LIVE_REST_EXCHANGES]
-            for future in as_completed(futures):
-                try:
-                    exchange, rows = future.result()
-                    if rows:
-                        successful += 1
-                        all_quotes.extend(rows)
-                except Exception as exc:
-                    log.warning("Exchange scan task failed: %s", str(exc)[:120])
-        log.info("TOP-700 exchange collection finished in %.1fs; successful=%s/%s",
-                 time.monotonic() - scan_started, successful, len(LIVE_REST_EXCHANGES))
+        pool = ThreadPoolExecutor(max_workers=20)
+        futures = {pool.submit(_fetch_exchange_bulk, exchange, wanted): exchange
+                   for exchange in LIVE_REST_EXCHANGES}
+        done, pending = wait(futures, timeout=18)
+        for future in done:
+            try:
+                exchange, rows = future.result()
+                if rows:
+                    successful += 1
+                    all_quotes.extend(rows)
+            except Exception as exc:
+                log.warning("Exchange scan task failed: %s", str(exc)[:120])
+        timed_out = [futures[future] for future in pending]
+        for future in pending:
+            future.cancel()
+        # Do not wait for unfinished public API calls; their results are intentionally
+        # excluded from this snapshot and the next scan can retry them.
+        pool.shutdown(wait=False, cancel_futures=True)
+        if timed_out:
+            log.warning("TOP-700 scan deadline reached: skipped slow exchanges: %s",
+                        ", ".join(timed_out))
+        log.info("TOP-700 exchange collection finished in %.1fs; successful=%s/%s; timed_out=%s",
+                 time.monotonic() - scan_started, successful, len(LIVE_REST_EXCHANGES), len(timed_out))
 
         # Same ticker does not always mean the same asset. Reject quotes that
         # differ materially from the TOP-700 reference price before comparing venues.

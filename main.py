@@ -654,14 +654,7 @@ async def show_arbitrage_top10(query, force=False):
             raise RuntimeError("TOP-700 coin list is empty")
         snapshot = await asyncio.to_thread(scan_top10_sync, coins, force)
         coin_names = {str(c.get('symbol') or '').upper(): c.get('name') for c in coins}
-        lines = [
-            "🏆 ТОП-10 СПОТОВЫХ АРБИТРАЖНЫХ РАЗНИЦ",
-            f"Обновлено: {snapshot['timestamp']} (Киев)",
-            f"Монет в сканировании: {snapshot['coin_count']} | "
-            f"Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']} | "
-            f"время сканирования: {snapshot.get('scan_seconds', '—')} сек. | капитализация: ≥ $1 млн",
-            "",
-        ]
+        lines = ["🏆 ТОП-10 СПОТОВЫХ СПРЕДОВ", ""]
         if snapshot["rows"]:
             for index, item in enumerate(snapshot["rows"], 1):
                 lines.append(
@@ -673,11 +666,7 @@ async def show_arbitrage_top10(query, force=False):
                 )
         else:
             lines.append("Пока не найдено положительных разниц между доступными биржами.")
-        lines += [
-            "",
-            "⚠️ В ТОП-10 допускаются монеты с рыночной капитализацией от $1 млн. Спред валовый, без комиссий, глубины стакана и проскальзывания.",
-            "Сканируются публичные спотовые тикеры; недоступные из региона/API биржи в результат не попадут.",
-        ]
+
         await query.edit_message_text(
             "\n".join(lines),
             reply_markup=arbitrage_top_keyboard(),
@@ -703,20 +692,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("📊 ТОП-700 монет", callback_data="top:0")],
                 [InlineKeyboardButton("🔎 Найти монету", callback_data="search")]]
     await update.message.reply_text(
-        "Привет! Я сканер крипторынка. Показываю ТОП-700 монет и сравниваю СПОТОВЫЕ цены на биржах.\n\n"
-        "Нажми «ТОП-10», чтобы найти крупнейшие спотовые разницы между биржами.\n\n"
-        "Команды: /top — список монет, /search BTC — поиск, /help — помощь.",
+        "Выбери действие:",
         reply_markup=InlineKeyboardMarkup(keyboard))
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Как пользоваться:\n"
-        "• /top — открыть ТОП-700 по капитализации.\n"
-        "• «ТОП-10 арбитражных разниц» — сканирование всех 700 тикеров через публичные биржевые ленты.\n"
-        "• Нажми на монету — бот проверит её спотовые пары на поддерживаемых биржах.\n"
-        "• /search BTC или отправь название/тикер — найти монету.\n\n"
-        "Цены обновляются при открытии карточки. Список монет кэшируется на 5 минут. "
-        "Сравниваются только котировки к USDT, USDC или USD; это информационный сканер, не финансовая рекомендация.")
+        " /top — список монет\n /search BTC — поиск монеты\n Нажми на монету, чтобы сравнить цены.",
 
 async def get_coins():
     return await asyncio.to_thread(load_coins)
@@ -813,22 +794,10 @@ async def coin_card(query, coin_id):
     coins = await get_coins()
     coin = next((item for item in coins if item["id"] == coin_id), None)
     if not coin:
-        return "Монета не найдена в текущем списке ТОП-700."
+        return "Монета не найдена."
     base = coin["symbol"].upper()
     scan = await asyncio.to_thread(market_prices, base)
     rows = scan["rows"]
-    statuses = scan["statuses"]
-    change = coin.get("price_change_percentage_24h")
-    change_text = "нет данных" if change is None else f"{change:+.2f}%"
-    lines = [
-        f"🪙 {coin['name']} ({base})",
-        f"Ранг: #{coin.get('market_cap_rank', '—')}",
-        f"Источник списка: {COIN_SOURCE}",
-        f"Изменение за 24ч: {change_text}",
-        "",
-        f"🌐 Проверено адаптеров: {len(LIVE_REST_EXCHANGES)} из {len(LIVE_REST_EXCHANGES)}",
-        f"✅ Получили котировку: {len(rows)} | ⚠️ Без котировки: {len(LIVE_REST_EXCHANGES) - len(rows)}",
-    ]
     opportunities = []
     for quote in ("USDT", "USDC", "USD"):
         same_quote = [row for row in rows if row[4] == quote]
@@ -837,38 +806,21 @@ async def coin_card(query, coin_id):
         buy = min(same_quote, key=lambda row: row[3])
         sell = max(same_quote, key=lambda row: row[2])
         if buy[0] != sell[0] and buy[3] > 0:
-            gross_pct = (sell[2] / buy[3] - 1) * 100
-            if gross_pct > 0:
-                opportunities.append((gross_pct, buy, sell))
+            spread = (sell[2] / buy[3] - 1) * 100
+            if spread > 0:
+                opportunities.append((spread, buy, sell))
+    lines = [f"🪙 {coin['name']} ({base})"]
     if opportunities:
-        gross_pct, buy, sell = max(opportunities, key=lambda item: item[0])
-        lines += [
-            "",
-            "🏆 ЛУЧШАЯ СПОТОВАЯ СВЯЗКА",
-            f"🟢 Купить на {buy[0]}: {fmt_price(buy[3])} ({buy[1]})",
-            f"🔴 Продать на {sell[0]}: {fmt_price(sell[2])} ({sell[1]})",
-            f"Разница до комиссий: +{gross_pct:.3f}%",
-            f"Валовая разница на 1 000 USD: {1000 * gross_pct / 100:.2f} USD",
-            "",
-            "Используются Ask для покупки и Bid для продажи — это реальные лучшие цены верхнего уровня стакана.",
-            "Комиссии, глубина стакана, проскальзывание, вывод и перевод между биржами пока не вычтены.",
-            "Для реального арбитража обычно нужны заранее размещённые средства на обеих биржах.",
-        ]
+        spread, buy, sell = max(opportunities, key=lambda item: item[0])
+        lines += ["", f"🟢 Купить: {buy[0]} — {fmt_price(buy[3])} {buy[4]}",
+                  f"🔴 Продать: {sell[0]} — {fmt_price(sell[2])} {sell[4]}",
+                  f"📈 Валовый спред: +{spread:.3f}%"]
     else:
-        lines += ["", "Положительная связка между разными биржами с одинаковой валютой котировки сейчас не найдена."]
+        lines += ["", "Пока нет подходящей связки между биржами."]
     if rows:
-        lines += ["", "📋 Котировки Bid / Ask:"]
-        for exchange, symbol, bid, ask, quote in sorted(rows, key=lambda row: row[3]):
-            lines.append(f"• {exchange} {symbol}: {fmt_price(bid)} / {fmt_price(ask)}")
-    lines += ["", "📊 СТАТУС КАЖДОЙ ПОДКЛЮЧЁННОЙ БИРЖИ:"]
-    for exchange in LIVE_REST_EXCHANGES:
-        lines.append(f"• {exchange}: {statuses[exchange]}")
-    lines += [
-        "",
-        f"Проверены все {len(LIVE_REST_EXCHANGES)} адаптеров; обновление кэша — до {MARKET_CACHE_TTL} сек.",
-        "Статус «нет котировки» означает, что API не вернул подходящую пару с корректными Bid/Ask; это может быть отсутствие пары, ограничение региона или временная ошибка.",
-        "Список показывает все биржи, подключённые к боту, но не все существующие биржи мира.",
-    ]
+        lines += ["", "Другие доступные цены:"]
+        for exchange, symbol, bid, ask, quote in sorted(rows, key=lambda row: row[3])[:12]:
+            lines.append(f"• {exchange}: {fmt_price(bid)} / {fmt_price(ask)} {quote}")
     return "\n".join(lines)
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):

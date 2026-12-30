@@ -544,30 +544,22 @@ def scan_top10_sync(coins, force=False):
         wanted = set(eligible_coins)
         all_quotes = []
         successful = 0
-        # Query exchanges in parallel and enforce a hard wall-clock deadline.
-        # A slow or region-blocked venue must never hold the Telegram request open indefinitely.
+        # Query every configured exchange in parallel. Do not discard a venue
+        # just because it responds more slowly than the others.
         scan_started = time.monotonic()
-        pool = ThreadPoolExecutor(max_workers=len(LIVE_REST_EXCHANGES))
-        futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
-                   for exchange in LIVE_REST_EXCHANGES]
-        completed, pending = wait(futures, timeout=35)
-        for future in completed:
-            try:
-                exchange, rows = future.result()
-                if rows:
-                    successful += 1
-                    all_quotes.extend(rows)
-            except Exception as exc:
-                log.warning("Exchange scan task failed: %s", str(exc)[:120])
-        if pending:
-            log.warning("TOP-700 scan deadline reached: %s/%s exchange tasks still running; using completed results",
-                        len(pending), len(futures))
-            for future in pending:
-                future.cancel()
-        # Do not wait for slow network threads when returning the scan result.
-        pool.shutdown(wait=False, cancel_futures=True)
-        log.info("TOP-700 exchange collection finished in %.1fs; completed=%s/%s",
-                 time.monotonic() - scan_started, len(completed), len(futures))
+        with ThreadPoolExecutor(max_workers=len(LIVE_REST_EXCHANGES)) as pool:
+            futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
+                       for exchange in LIVE_REST_EXCHANGES]
+            for future in as_completed(futures):
+                try:
+                    exchange, rows = future.result()
+                    if rows:
+                        successful += 1
+                        all_quotes.extend(rows)
+                except Exception as exc:
+                    log.warning("Exchange scan task failed: %s", str(exc)[:120])
+        log.info("TOP-700 exchange collection finished in %.1fs; successful=%s/%s",
+                 time.monotonic() - scan_started, successful, len(LIVE_REST_EXCHANGES))
 
         # Same ticker does not always mean the same asset. Reject quotes that
         # differ materially from the TOP-700 reference price before comparing venues.
@@ -646,8 +638,7 @@ def arbitrage_top_keyboard():
 async def show_arbitrage_top10(query, force=False):
     try:
         await query.edit_message_text(
-            "⏳ Сканирую ТОП-700. Обычно это занимает 10–35 секунд; "
-            "медленные биржи будут пропущены, чтобы не задерживать результат…"
+            "⏳ Собираю котировки со всех подключённых бирж. Дождись завершения сканирования…"
         )
         coins = await get_coins()
         if not coins:

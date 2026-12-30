@@ -6,7 +6,7 @@ import threading
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import ccxt
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 import requests
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
@@ -88,16 +88,18 @@ def load_coins(force=False):
     if COINS and not force and time.time() - COINS_AT < COIN_TTL:
         return COINS
 
+    # CoinPaprika supplies the ranked ticker list in one request; use it first
+    # to avoid seven sequential CoinGecko requests and their built-in delays.
     try:
-        result = load_coins_from_coingecko()
-        source = "CoinGecko"
+        result = load_coins_from_coinpaprika()
+        source = "CoinPaprika"
     except Exception as primary_error:
-        log.warning("CoinGecko unavailable (%s); trying CoinPaprika fallback", primary_error)
+        log.warning("CoinPaprika unavailable (%s); trying CoinGecko", primary_error)
         try:
-            result = load_coins_from_coinpaprika()
-            source = "CoinPaprika"
+            result = load_coins_from_coingecko()
+            source = "CoinGecko"
         except Exception:
-            log.exception("Both CoinGecko and CoinPaprika failed")
+            log.exception("Both CoinPaprika and CoinGecko failed")
             # Keep the last good in-memory snapshot rather than replacing it with nothing.
             if COINS:
                 log.warning("Using stale cached coin list")
@@ -486,8 +488,8 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
     client = None
     try:
         client = exchange_class({
-            "enableRateLimit": True,
-            "timeout": 7000,
+            "enableRateLimit": False,
+            "timeout": 5000,
             "options": {"defaultType": "spot"},
         })
         client.load_markets()
@@ -542,18 +544,30 @@ def scan_top10_sync(coins, force=False):
         wanted = set(eligible_coins)
         all_quotes = []
         successful = 0
-        # Collect completed exchanges immediately instead of waiting in submission order.
-        with ThreadPoolExecutor(max_workers=11) as pool:
-            futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
-                       for exchange in LIVE_REST_EXCHANGES]
-            for future in as_completed(futures):
-                try:
-                    exchange, rows = future.result()
-                    if rows:
-                        successful += 1
-                        all_quotes.extend(rows)
-                except Exception as exc:
-                    log.warning("Exchange scan task failed: %s", str(exc)[:120])
+        # Query exchanges in parallel and enforce a hard wall-clock deadline.
+        # A slow or region-blocked venue must never hold the Telegram request open indefinitely.
+        scan_started = time.monotonic()
+        pool = ThreadPoolExecutor(max_workers=len(LIVE_REST_EXCHANGES))
+        futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
+                   for exchange in LIVE_REST_EXCHANGES]
+        completed, pending = wait(futures, timeout=35)
+        for future in completed:
+            try:
+                exchange, rows = future.result()
+                if rows:
+                    successful += 1
+                    all_quotes.extend(rows)
+            except Exception as exc:
+                log.warning("Exchange scan task failed: %s", str(exc)[:120])
+        if pending:
+            log.warning("TOP-700 scan deadline reached: %s/%s exchange tasks still running; using completed results",
+                        len(pending), len(futures))
+            for future in pending:
+                future.cancel()
+        # Do not wait for slow network threads when returning the scan result.
+        pool.shutdown(wait=False, cancel_futures=True)
+        log.info("TOP-700 exchange collection finished in %.1fs; completed=%s/%s",
+                 time.monotonic() - scan_started, len(completed), len(futures))
 
         # Same ticker does not always mean the same asset. Reject quotes that
         # differ materially from the TOP-700 reference price before comparing venues.
@@ -604,6 +618,7 @@ def scan_top10_sync(coins, force=False):
             "matched_markets": len(all_quotes),
             "timestamp": datetime.now(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M:%S"),
             "coin_count": len(coins),
+            "scan_seconds": round(time.monotonic() - scan_started, 1),
         }
         TOP10_CACHE = snapshot
         TOP10_CACHE_AT = time.time()
@@ -631,8 +646,8 @@ def arbitrage_top_keyboard():
 async def show_arbitrage_top10(query, force=False):
     try:
         await query.edit_message_text(
-            "⏳ Сканирую ТОП-700 монет по публичным спотовым котировкам бирж. "
-            "Это может занять до минуты…"
+            "⏳ Сканирую ТОП-700. Обычно это занимает 10–35 секунд; "
+            "медленные биржи будут пропущены, чтобы не задерживать результат…"
         )
         coins = await get_coins()
         if not coins:
@@ -643,7 +658,8 @@ async def show_arbitrage_top10(query, force=False):
             "🏆 ТОП-10 СПОТОВЫХ АРБИТРАЖНЫХ РАЗНИЦ",
             f"Обновлено: {snapshot['timestamp']} (Киев)",
             f"Монет в сканировании: {snapshot['coin_count']} | "
-            f"Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']} | капитализация монет: ≥ $1 млн",
+            f"Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']} | "
+            f"время сканирования: {snapshot.get('scan_seconds', '—')} сек. | капитализация: ≥ $1 млн",
             "",
         ]
         if snapshot["rows"]:

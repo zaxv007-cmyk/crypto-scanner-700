@@ -926,8 +926,21 @@ async def handle_health(reader, writer):
         await writer.wait_closed()
 
 
+def polling_error(error):
+    """Synchronous callback used by PTB when long-polling encounters a network/API error."""
+    log.error("Telegram polling error: %s", error, exc_info=(type(error), error, error.__traceback__))
+
+
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Log handler failures instead of silently leaving a callback unanswered."""
+    log.exception("Unhandled Telegram update error", exc_info=context.error)
+
+
 async def run_bot():
+    # PTB's defaults are short for unstable free-hosting networks. Longer
+    # connection timeouts plus unlimited bootstrap retries keep polling alive.
     app = Application.builder().token(BOT_TOKEN).build()
+    app.add_error_handler(global_error_handler)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("top", top_cmd))
@@ -943,8 +956,18 @@ async def run_bot():
     try:
         async with app:
             await app.start()
-            await app.updater.start_polling(drop_pending_updates=False)
-            log.info("Telegram bot polling started")
+            await app.updater.start_polling(
+                drop_pending_updates=False,
+                timeout=20,
+                read_timeout=30,
+                write_timeout=30,
+                connect_timeout=20,
+                pool_timeout=30,
+                bootstrap_retries=-1,
+                poll_interval=1.0,
+                error_callback=polling_error,
+            )
+            log.info("Telegram bot polling started with automatic network retries")
             await asyncio.Event().wait()
     finally:
         if app.updater and app.updater.running:

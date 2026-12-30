@@ -507,20 +507,33 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
             return exchange_id, []
 
         found = []
-        # Small batches avoid oversized request URLs and venue-specific limits.
-        for offset in range(0, len(symbols), 40):
-            batch = symbols[offset:offset + 40]
+        # Respect stricter public API limits on CEX.IO. Crypto.com CCXT only
+        # accepts one symbol per fetch_tickers call; do not fan out hundreds of
+        # single-symbol requests in a public scan.
+        batch_size = 20 if exchange_id == "cex" else 40
+        if exchange_id == "cryptocom":
+            log.info("Exchange cryptocom skipped: CCXT adapter does not support safe bulk spot tickers")
+            return exchange_id, []
+        for offset in range(0, len(symbols), batch_size):
+            batch = symbols[offset:offset + batch_size]
             try:
                 tickers = client.fetch_tickers(batch)
+                if exchange_id == "cex" and offset + batch_size < len(symbols):
+                    time.sleep(1.0)
             except TypeError as exc:
                 # Never fall back to an unbounded fetch_tickers() call.
                 log.warning("Exchange %s does not support bounded ticker batches: %s",
                             exchange_id, str(exc)[:120])
                 continue
             except Exception as exc:
+                message = str(exc)[:120]
                 log.warning("Ticker batch failed on %s (%s/%s): %s",
-                            exchange_id, offset + 1, len(symbols),
-                            str(exc)[:120])
+                            exchange_id, offset + 1, len(symbols), message)
+                # A hard rate-limit response means the venue is throttling this
+                # IP. Stop this venue's scan instead of hammering it with more calls.
+                if "rate limit" in message.lower() or "too many requests" in message.lower() or "429" in message:
+                    log.warning("Exchange %s scan stopped early due to rate limiting", exchange_id)
+                    break
                 continue
 
             for symbol, ticker in (tickers or {}).items():

@@ -539,10 +539,8 @@ def scan_top10_sync(coins, force=False):
         # Include every coin in the requested TOP-700 list; do not silently
         # remove lower-cap assets. Keep all same-symbol references to avoid
         # validating an exchange ticker against the wrong project.
-        # A ticker alone is not a reliable asset identifier. If TOP-700
-        # contains multiple projects with the same symbol (e.g. native SOL and
-        # Binance-Peg SOL, or bridged USDC assets), exclude that symbol rather
-        # than mixing unrelated assets into a fake cross-exchange spread.
+        # Exchange APIs expose symbols, not globally unique project IDs.
+        # Ambiguous symbols are excluded to avoid mixing wrapped/bridged assets.
         symbol_groups = {}
         for coin in coins:
             symbol = str(coin.get("symbol") or "").strip().upper()
@@ -611,8 +609,9 @@ def scan_top10_sync(coins, force=False):
             references = [float(reference_coin.get("current_price") or 0)] if reference_coin else []
             if not references or bid <= 0 or ask <= 0 or ask < bid:
                 continue
-            # A duplicate ticker is valid if it matches at least one TOP-700 asset.
-            if not any(abs(bid / ref - 1) <= 0.10 and abs(ask / ref - 1) <= 0.10
+            # Reference prices are USD-denominated. A 5% sanity band allows
+            # ordinary venue/FX variation while rejecting unrelated same-ticker assets.
+            if not any(abs(bid / ref - 1) <= 0.05 and abs(ask / ref - 1) <= 0.05
                        for ref in references if ref > 0):
                 nearest_reference = min(
                     (ref for ref in references if ref > 0),
@@ -647,13 +646,22 @@ def scan_top10_sync(coins, force=False):
                             "sell_bid": sell[1], "spread": spread,
                         })
 
-        # A ticker can appear under multiple stablecoin quotes; keep the best valid route per coin.
-        best_by_coin = {}
+        # Keep multiple independent routes per coin. This avoids hiding other
+        # venues where the same asset has a meaningful spread, while limiting
+        # one coin to two entries so the list remains diversified.
+        ranked.sort(key=lambda item: item["spread"], reverse=True)
+        result = []
+        seen_routes = set()
+        per_coin = {}
         for item in ranked:
-            current = best_by_coin.get(item["base"])
-            if current is None or item["spread"] > current["spread"]:
-                best_by_coin[item["base"]] = item
-        result = sorted(best_by_coin.values(), key=lambda item: item["spread"], reverse=True)[:10]
+            key = (item["base"], item["quote"], item["buy_exchange"], item["sell_exchange"])
+            if key in seen_routes or per_coin.get(item["base"], 0) >= 2:
+                continue
+            seen_routes.add(key)
+            per_coin[item["base"]] = per_coin.get(item["base"], 0) + 1
+            result.append(item)
+            if len(result) == 10:
+                break
         snapshot = {
             "rows": result,
             "successful_exchanges": successful,
@@ -704,7 +712,12 @@ async def show_arbitrage_top10(query, force=False):
             for coin in coins
             if symbol_counts.get(str(coin.get("symbol") or "").upper()) == 1
         }
-        lines = ["🏆 ТОП-10 СПОТОВЫХ СПРЕДОВ", ""]
+        lines = [
+            "🏆 ТОП-10 СПОТОВЫХ СПРЕДОВ",
+            f"Монет в базе: {snapshot['coin_count']} | Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']}",
+            f"Рынков собрано: {snapshot['matched_markets']} | Время: {snapshot['scan_seconds']} сек.",
+            ""
+        ]
         if snapshot["rows"]:
             for index, item in enumerate(snapshot["rows"], 1):
                 lines.append(
@@ -716,6 +729,7 @@ async def show_arbitrage_top10(query, force=False):
                 )
         else:
             lines.append("Пока не найдено положительных разниц между доступными биржами.")
+        lines += ["", "⚠️ Спред валовый: комиссии, глубина стакана, проскальзывание, вывод и перевод не вычтены."]
 
         await query.edit_message_text(
             "\n".join(lines),
@@ -847,32 +861,49 @@ async def coin_card(query, coin_id):
     coin = next((item for item in coins if item["id"] == coin_id), None)
     if not coin:
         return "Монета не найдена."
-    base = coin["symbol"].upper()
+    base = str(coin.get("symbol") or "").upper()
+    duplicates = [item for item in coins
+                  if str(item.get("symbol") or "").upper() == base]
+    if len(duplicates) > 1:
+        names = ", ".join(str(item.get("name") or item.get("id")) for item in duplicates[:4])
+        return (f"⚠️ Тикер {base} неоднозначен: в ТОП-700 есть несколько проектов ({names}). "
+                "Надёжное сравнение только по тикеру невозможно.")
     scan = await asyncio.to_thread(market_prices, base)
     rows = scan["rows"]
     opportunities = []
     for quote in ("USDT", "USDC", "USD"):
         same_quote = [row for row in rows if row[4] == quote]
-        if len(same_quote) < 2:
-            continue
-        buy = min(same_quote, key=lambda row: row[3])
-        sell = max(same_quote, key=lambda row: row[2])
-        if buy[0] != sell[0] and buy[3] > 0:
-            spread = (sell[2] / buy[3] - 1) * 100
-            if spread > 0:
-                opportunities.append((spread, buy, sell))
+        for buy in same_quote:
+            for sell in same_quote:
+                if buy[0] == sell[0] or buy[3] <= 0:
+                    continue
+                spread = (sell[2] / buy[3] - 1) * 100
+                if 0.05 <= spread <= 15.0:
+                    opportunities.append((spread, buy, sell))
+    opportunities.sort(key=lambda item: item[0], reverse=True)
     lines = [f"🪙 {coin['name']} ({base})"]
     if opportunities:
-        spread, buy, sell = max(opportunities, key=lambda item: item[0])
-        lines += ["", f"🟢 Купить: {buy[0]} — {fmt_price(buy[3])} {buy[4]}",
-                  f"🔴 Продать: {sell[0]} — {fmt_price(sell[2])} {sell[4]}",
-                  f"📈 Валовый спред: +{spread:.3f}%"]
+        lines += ["", "Лучшие связки (одинаковая торговая пара):"]
+        seen = set()
+        count = 0
+        for spread, buy, sell in opportunities:
+            key = (buy[4], buy[0], sell[0])
+            if key in seen:
+                continue
+            seen.add(key)
+            count += 1
+            lines.append(f"{count}. Купить {buy[0]}: {fmt_price(buy[3])} {buy[4]} → "
+                         f"Продать {sell[0]}: {fmt_price(sell[2])} {sell[4]} "
+                         f"(валовый +{spread:.3f}%)")
+            if count >= 5:
+                break
     else:
         lines += ["", "Пока нет подходящей связки между биржами."]
     if rows:
-        lines += ["", "Другие доступные цены:"]
-        for exchange, symbol, bid, ask, quote in sorted(rows, key=lambda row: row[3])[:12]:
-            lines.append(f"• {exchange}: {fmt_price(bid)} / {fmt_price(ask)} {quote}")
+        lines += ["", f"Котировки получены с {len({row[0] for row in rows})} бирж:"]
+        for exchange, symbol, bid, ask, quote in sorted(rows, key=lambda row: row[3])[:16]:
+            lines.append(f"• {exchange}: bid {fmt_price(bid)} / ask {fmt_price(ask)} {quote}")
+    lines += ["", "⚠️ Спред валовый: комиссии, глубина стакана и проскальзывание не вычтены."]
     return "\n".join(lines)
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):

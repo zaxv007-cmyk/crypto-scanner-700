@@ -476,7 +476,7 @@ def fmt_price(value):
 
 
 def _fetch_exchange_bulk(exchange_id, wanted_bases):
-    """Fetch one public bulk spot-ticker snapshot from an exchange via CCXT."""
+    """Fetch only relevant stable-quote spot markets in small public API batches."""
     exchange_class = getattr(ccxt, exchange_id, None)
     if exchange_class is None:
         return exchange_id, []
@@ -489,29 +489,56 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
             "options": {"defaultType": "spot"},
         })
         client.load_markets()
-        # Ignore derivative-only venues and exchanges without a bulk public ticker endpoint.
-        if not any(market.get("spot") and market.get("active") is not False
-                   for market in client.markets.values()):
-            return exchange_id, []
-        if not client.has.get("fetchTickers"):
-            return exchange_id, []
-        tickers = client.fetch_tickers()
-        found = []
-        for symbol, ticker in (tickers or {}).items():
-            market = client.markets.get(symbol) or {}
+
+        # Never request every ticker on an exchange: several APIs generate
+        # enormous URLs or default to non-USD quote markets (e.g. BTC/KRW).
+        # Select only active spot pairs whose base is in TOP-700 and whose
+        # quote is one of the explicitly comparable stable/fiat currencies.
+        symbols = []
+        for symbol, market in client.markets.items():
             if not market or not market.get("spot") or market.get("active") is False:
                 continue
             base = str(market.get("base") or "").upper()
             quote = str(market.get("quote") or "").upper()
-            if base not in wanted_bases or quote not in STABLE_QUOTES:
-                continue
+            if base in wanted_bases and quote in STABLE_QUOTES:
+                symbols.append(symbol)
+
+        if not symbols or not client.has.get("fetchTickers"):
+            return exchange_id, []
+
+        found = []
+        # Small batches avoid oversized request URLs and venue-specific limits.
+        for offset in range(0, len(symbols), 40):
+            batch = symbols[offset:offset + 40]
             try:
-                bid = float(ticker.get("bid") or 0)
-                ask = float(ticker.get("ask") or 0)
-            except (TypeError, ValueError):
+                tickers = client.fetch_tickers(batch)
+            except TypeError:
+                # Some CCXT adapters do not accept a symbol list.
+                tickers = client.fetch_tickers()
+            except Exception as exc:
+                log.warning("Ticker batch failed on %s (%s/%s): %s",
+                            exchange_id, offset + 1, len(symbols),
+                            str(exc)[:120])
                 continue
-            if bid > 0 and ask > 0 and ask >= bid:
-                found.append((base, quote, exchange_id, bid, ask))
+
+            for symbol, ticker in (tickers or {}).items():
+                market = client.markets.get(symbol) or {}
+                if not market or not market.get("spot") or market.get("active") is False:
+                    continue
+                base = str(market.get("base") or "").upper()
+                quote = str(market.get("quote") or "").upper()
+                if base not in wanted_bases or quote not in STABLE_QUOTES:
+                    continue
+                try:
+                    bid = float(ticker.get("bid") or 0)
+                    ask = float(ticker.get("ask") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if bid > 0 and ask > 0 and ask >= bid:
+                    found.append((base, quote, exchange_id, bid, ask))
+
+        log.info("Exchange %s: requested %s relevant pairs, received %s valid quotes",
+                 exchange_id, len(symbols), len(found))
         return exchange_id, found
     except Exception as exc:
         log.warning("Bulk ticker scan failed on %s: %s", exchange_id, str(exc)[:160])
@@ -609,9 +636,11 @@ def scan_top10_sync(coins, force=False):
             references = [float(reference_coin.get("current_price") or 0)] if reference_coin else []
             if not references or bid <= 0 or ask <= 0 or ask < bid:
                 continue
-            # Reference prices are USD-denominated. A 5% sanity band allows
-            # ordinary venue/FX variation while rejecting unrelated same-ticker assets.
-            if not any(abs(bid / ref - 1) <= 0.05 and abs(ask / ref - 1) <= 0.05
+            # Validate the quote midpoint against the reference price.
+            # Checking bid and ask independently incorrectly rejects legitimate
+            # wide-spread books whose midpoint still matches the same asset.
+            midpoint = (bid + ask) / 2
+            if not any(abs(midpoint / ref - 1) <= 0.08
                        for ref in references if ref > 0):
                 nearest_reference = min(
                     (ref for ref in references if ref > 0),

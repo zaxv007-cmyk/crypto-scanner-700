@@ -122,7 +122,7 @@ MARKET_CACHE_TTL = 15
 TOP10_CACHE = None
 TOP10_CACHE_AT = 0
 TOP10_CACHE_TTL = 60
-MIN_MARKET_CAP_USD = 0
+MIN_MARKET_CAP_USD = 1_000_000
 TOP10_SCAN_LOCK = threading.Lock()
 
 
@@ -484,7 +484,7 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
     try:
         client = exchange_class({
             "enableRateLimit": True,
-            "timeout": 5000,
+            "timeout": 10000,
             "maxRetriesOnFailure": 0,
             "options": {"defaultType": "spot"},
         })
@@ -512,9 +512,11 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
             batch = symbols[offset:offset + 40]
             try:
                 tickers = client.fetch_tickers(batch)
-            except TypeError:
-                # Some CCXT adapters do not accept a symbol list.
-                tickers = client.fetch_tickers()
+            except TypeError as exc:
+                # Never fall back to an unbounded fetch_tickers() call.
+                log.warning("Exchange %s does not support bounded ticker batches: %s",
+                            exchange_id, str(exc)[:120])
+                continue
             except Exception as exc:
                 log.warning("Ticker batch failed on %s (%s/%s): %s",
                             exchange_id, offset + 1, len(symbols),
@@ -572,7 +574,8 @@ def scan_top10_sync(coins, force=False):
         for coin in coins:
             symbol = str(coin.get("symbol") or "").strip().upper()
             price = float(coin.get("current_price") or 0)
-            if symbol and price > 0:
+            market_cap = float(coin.get("market_cap") or 0)
+            if symbol and price > 0 and market_cap >= MIN_MARKET_CAP_USD:
                 symbol_groups.setdefault(symbol, []).append(coin)
 
         ambiguous_symbols = {
@@ -603,10 +606,11 @@ def scan_top10_sync(coins, force=False):
         # Never let a slow or region-blocked exchange hold the user's scan hostage.
         # Each venue gets short HTTP timeouts; return partial results after a hard deadline.
         scan_started = time.monotonic()
-        pool = ThreadPoolExecutor(max_workers=20)
+        pool = ThreadPoolExecutor(max_workers=len(LIVE_REST_EXCHANGES))
         futures = {pool.submit(_fetch_exchange_bulk, exchange, wanted): exchange
                    for exchange in LIVE_REST_EXCHANGES}
-        done, pending = wait(futures, timeout=18)
+        # Allow all configured venues time to load markets and return bounded batches.
+        done, pending = wait(futures, timeout=45)
         for future in done:
             try:
                 exchange, rows = future.result()
@@ -698,6 +702,8 @@ def scan_top10_sync(coins, force=False):
             "matched_markets": len(all_quotes),
             "timestamp": datetime.now(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M:%S"),
             "coin_count": len(coins),
+            "eligible_coin_count": len(eligible_coins),
+            "min_market_cap_usd": MIN_MARKET_CAP_USD,
             "scan_seconds": round(time.monotonic() - scan_started, 1),
         }
         TOP10_CACHE = snapshot
@@ -743,8 +749,9 @@ async def show_arbitrage_top10(query, force=False):
         }
         lines = [
             "🏆 ТОП-10 СПОТОВЫХ СПРЕДОВ",
-            f"Монет в базе: {snapshot['coin_count']} | Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']}",
-            f"Рынков собрано: {snapshot['matched_markets']} | Время: {snapshot['scan_seconds']} сек.",
+            f"Монет в базе: {snapshot['coin_count']} | Капитализация от $1 млн: {snapshot['eligible_coin_count']}",
+            f"Бирж с котировками: {snapshot['successful_exchanges']}/{snapshot['total_exchanges']} | Рынков: {snapshot['matched_markets']}",
+            f"Время сканирования: {snapshot['scan_seconds']} сек.",
             ""
         ]
         if snapshot["rows"]:

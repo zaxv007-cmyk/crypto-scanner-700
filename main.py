@@ -693,7 +693,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        " /top — список монет\n /search BTC — поиск монеты\n Нажми на монету, чтобы сравнить цены.",
+        "/top — список монет\n/search BTC — поиск монеты\nНажми на монету, чтобы сравнить цены."
+    )
+
 
 async def get_coins():
     return await asyncio.to_thread(load_coins)
@@ -821,7 +823,14 @@ async def coin_card(query, coin_id):
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    try:
+        await q.answer()
+    except BadRequest as exc:
+        # Telegram callback queries expire; an old button press must not crash the handler.
+        if "Query is too old" in str(exc) or "query id is invalid" in str(exc):
+            log.info("Ignored expired callback query")
+            return
+        raise
     if q.data in ("arbtop", "arbtop:refresh"):
         await show_arbitrage_top10(q, force=(q.data == "arbtop:refresh"))
     elif q.data.startswith("top:"):

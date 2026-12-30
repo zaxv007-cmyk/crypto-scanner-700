@@ -539,13 +539,40 @@ def scan_top10_sync(coins, force=False):
         # Include every coin in the requested TOP-700 list; do not silently
         # remove lower-cap assets. Keep all same-symbol references to avoid
         # validating an exchange ticker against the wrong project.
-        eligible_coins = {}
+        # A ticker alone is not a reliable asset identifier. If TOP-700
+        # contains multiple projects with the same symbol (e.g. native SOL and
+        # Binance-Peg SOL, or bridged USDC assets), exclude that symbol rather
+        # than mixing unrelated assets into a fake cross-exchange spread.
+        symbol_groups = {}
         for coin in coins:
             symbol = str(coin.get("symbol") or "").strip().upper()
             price = float(coin.get("current_price") or 0)
             if symbol and price > 0:
-                eligible_coins.setdefault(symbol, []).append(coin)
+                symbol_groups.setdefault(symbol, []).append(coin)
+
+        ambiguous_symbols = {
+            symbol: entries for symbol, entries in symbol_groups.items()
+            if len(entries) != 1
+        }
+        excluded_name_markers = (
+            "wrapped", "bridged", "binance-peg", "wormhole", "portal",
+            "staked", "liquid staked", "tokenized", "synthetic",
+        )
+        eligible_coins = {}
+        for symbol, entries in symbol_groups.items():
+            if len(entries) != 1:
+                continue
+            coin = entries[0]
+            name = str(coin.get("name") or "").lower()
+            if any(marker in name for marker in excluded_name_markers):
+                continue
+            eligible_coins[symbol] = coin
+
         wanted = set(eligible_coins)
+        log.info(
+            "Arbitrage identity filter: %s unique symbols enabled; %s ambiguous symbols excluded",
+            len(wanted), len(ambiguous_symbols)
+        )
         all_quotes = []
         successful = 0
         # Never let a slow or region-blocked exchange hold the user's scan hostage.
@@ -580,8 +607,8 @@ def scan_top10_sync(coins, force=False):
         # USD, USDT and USDC are kept separate and never mixed.
         grouped = {}
         for base, quote, exchange, bid, ask in all_quotes:
-            references = [float(c.get("current_price") or 0)
-                          for c in eligible_coins.get(base, [])]
+            reference_coin = eligible_coins.get(base)
+            references = [float(reference_coin.get("current_price") or 0)] if reference_coin else []
             if not references or bid <= 0 or ask <= 0 or ask < bid:
                 continue
             # A duplicate ticker is valid if it matches at least one TOP-700 asset.
@@ -668,7 +695,15 @@ async def show_arbitrage_top10(query, force=False):
         if not coins:
             raise RuntimeError("TOP-700 coin list is empty")
         snapshot = await asyncio.to_thread(scan_top10_sync, coins, force)
-        coin_names = {str(c.get('symbol') or '').upper(): c.get('name') for c in coins}
+        symbol_counts = {}
+        for coin in coins:
+            symbol = str(coin.get("symbol") or "").upper()
+            symbol_counts[symbol] = symbol_counts.get(symbol, 0) + 1
+        coin_names = {
+            str(coin.get("symbol") or "").upper(): coin.get("name")
+            for coin in coins
+            if symbol_counts.get(str(coin.get("symbol") or "").upper()) == 1
+        }
         lines = ["🏆 ТОП-10 СПОТОВЫХ СПРЕДОВ", ""]
         if snapshot["rows"]:
             for index, item in enumerate(snapshot["rows"], 1):

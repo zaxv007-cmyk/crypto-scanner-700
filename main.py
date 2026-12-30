@@ -578,9 +578,14 @@ def scan_top10_sync(coins, force=False):
             # A duplicate ticker is valid if it matches at least one TOP-700 asset.
             if not any(abs(bid / ref - 1) <= 0.10 and abs(ask / ref - 1) <= 0.10
                        for ref in references if ref > 0):
+                nearest_reference = min(
+                    (ref for ref in references if ref > 0),
+                    key=lambda ref: abs(bid / ref - 1) + abs(ask / ref - 1),
+                    default=0.0,
+                )
                 log.info(
-                    "Rejected suspicious ticker mapping %s %s on %s: bid %.10g ask %.10g reference %.10g",
-                    base, quote, exchange, bid, ask, reference
+                    "Rejected suspicious ticker mapping %s %s on %s: bid %.10g ask %.10g nearest_reference %.10g",
+                    base, quote, exchange, bid, ask, nearest_reference
                 )
                 continue
             grouped.setdefault((base, quote), []).append((exchange, bid, ask))
@@ -589,17 +594,22 @@ def scan_top10_sync(coins, force=False):
         for (base, quote), quotes in grouped.items():
             if len(quotes) < 2:
                 continue
-            buy = min(quotes, key=lambda item: item[2])
-            sell = max(quotes, key=lambda item: item[1])
-            if buy[0] == sell[0] or buy[2] <= 0:
-                continue
-            spread = (sell[1] / buy[2] - 1) * 100
-            if 0.05 <= spread <= 15.0:
-                ranked.append({
-                    "base": base, "quote": quote, "buy_exchange": buy[0],
-                    "buy_ask": buy[2], "sell_exchange": sell[0],
-                    "sell_bid": sell[1], "spread": spread,
-                })
+            # Compare only routes between different exchanges. The cheapest ask
+            # and highest bid can belong to the same venue; skipping that pair
+            # must not hide the next-best valid cross-exchange opportunity.
+            for buy in quotes:
+                if buy[2] <= 0:
+                    continue
+                for sell in quotes:
+                    if buy[0] == sell[0]:
+                        continue
+                    spread = (sell[1] / buy[2] - 1) * 100
+                    if 0.05 <= spread <= 15.0:
+                        ranked.append({
+                            "base": base, "quote": quote, "buy_exchange": buy[0],
+                            "buy_ask": buy[2], "sell_exchange": sell[0],
+                            "sell_bid": sell[1], "spread": spread,
+                        })
 
         # A ticker can appear under multiple stablecoin quotes; keep the best valid route per coin.
         best_by_coin = {}

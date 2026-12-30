@@ -24,14 +24,9 @@ COINS = []
 COINS_AT = 0
 COIN_TTL = 300
 COIN_SOURCE = "не загружен"
-EXCHANGE_IDS = [
-    "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx",
-    "kraken", "coinbase", "cryptocom", "bitstamp", "gemini", "bitfinex",
-    "poloniex", "bitmart", "bingx", "whitebit", "coinex", "ascendex",
-    "lbank", "xt", "phemex", "woo", "hashkey", "toobit", "bitrue",
-    "biconomy", "bitvavo", "bitpanda", "exmo", "cex", "btcmarkets",
-    "independentreserve", "upbit", "bithumb", "bitbank", "bitflyer",
-]
+# Discover the full exchange catalogue shipped with the installed CCXT version.
+# Each venue is checked at runtime for public spot markets and fetch_tickers support.
+EXCHANGE_IDS = list(dict.fromkeys(ccxt.exchanges))
 STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_blocked_until = {}
 exchange_blocked_lock = threading.Lock()
@@ -114,14 +109,7 @@ def load_coins(force=False):
 
 # Public spot best-bid/best-ask adapters. No API keys and no CCXT market-catalog loading.
 # This is an expandable registry: only endpoints that return real quotes count as live.
-LIVE_REST_EXCHANGES = [
-    "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx",
-    "kraken", "coinbase", "cryptocom", "bitstamp", "gemini", "bitfinex",
-    "poloniex", "bitmart", "bingx", "whitebit", "coinex", "ascendex",
-    "lbank", "xt", "phemex", "woo", "hashkey", "toobit", "bitrue",
-    "biconomy", "bitvavo", "bitpanda", "exmo", "cex", "btcmarkets",
-    "independentreserve", "upbit", "bithumb", "bitbank", "bitflyer",
-]
+LIVE_REST_EXCHANGES = EXCHANGE_IDS
 LIVE_REST_TIMEOUT = 3.5
 market_scan_lock = threading.Lock()
 market_price_cache = {}
@@ -490,11 +478,17 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
     client = None
     try:
         client = exchange_class({
-            "enableRateLimit": False,
-            "timeout": 5000,
+            "enableRateLimit": True,
+            "timeout": 10000,
             "options": {"defaultType": "spot"},
         })
         client.load_markets()
+        # Ignore derivative-only venues and exchanges without a bulk public ticker endpoint.
+        if not any(market.get("spot") and market.get("active") is not False
+                   for market in client.markets.values()):
+            return exchange_id, []
+        if not client.has.get("fetchTickers"):
+            return exchange_id, []
         tickers = client.fetch_tickers()
         found = []
         for symbol, ticker in (tickers or {}).items():
@@ -549,7 +543,9 @@ def scan_top10_sync(coins, force=False):
         # Query every configured exchange in parallel. Do not discard a venue
         # just because it responds more slowly than the others.
         scan_started = time.monotonic()
-        with ThreadPoolExecutor(max_workers=len(LIVE_REST_EXCHANGES)) as pool:
+        # Keep concurrency bounded to avoid overwhelming free hosting and public APIs.
+        # Every discovered exchange is still processed; none is dropped by a global deadline.
+        with ThreadPoolExecutor(max_workers=16) as pool:
             futures = [pool.submit(_fetch_exchange_bulk, exchange, wanted)
                        for exchange in LIVE_REST_EXCHANGES]
             for future in as_completed(futures):
@@ -896,7 +892,7 @@ async def run_bot():
     port = int(os.getenv("PORT", "10000"))
     server = await asyncio.start_server(handle_health, "0.0.0.0", port)
     log.info("Health web server listening on port %s", port)
-    log.info("Exchange registry: %s listed; live public REST adapters: %s", len(EXCHANGE_IDS), ", ".join(LIVE_REST_EXCHANGES))
+    log.info("CCXT exchange catalogue: %s venues; spot ticker capability checked per venue", len(EXCHANGE_IDS))
 
     try:
         async with app:

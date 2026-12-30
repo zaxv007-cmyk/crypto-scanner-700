@@ -122,7 +122,7 @@ MARKET_CACHE_TTL = 15
 TOP10_CACHE = None
 TOP10_CACHE_AT = 0
 TOP10_CACHE_TTL = 60
-MIN_MARKET_CAP_USD = 1_000_000
+MIN_MARKET_CAP_USD = 0
 TOP10_SCAN_LOCK = threading.Lock()
 
 
@@ -535,13 +535,15 @@ def scan_top10_sync(coins, force=False):
         if not force and TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
             return TOP10_CACHE
 
-        eligible_coins = {
-            str(c.get("symbol") or "").upper(): c
-            for c in coins
-            if str(c.get("symbol") or "").strip()
-            and float(c.get("market_cap") or 0) >= MIN_MARKET_CAP_USD
-            and float(c.get("current_price") or 0) > 0
-        }
+        # Include every coin in the requested TOP-700 list; do not silently
+        # remove lower-cap assets. Keep all same-symbol references to avoid
+        # validating an exchange ticker against the wrong project.
+        eligible_coins = {}
+        for coin in coins:
+            symbol = str(coin.get("symbol") or "").strip().upper()
+            price = float(coin.get("current_price") or 0)
+            if symbol and price > 0:
+                eligible_coins.setdefault(symbol, []).append(coin)
         wanted = set(eligible_coins)
         all_quotes = []
         successful = 0
@@ -569,13 +571,13 @@ def scan_top10_sync(coins, force=False):
         # USD, USDT and USDC are kept separate and never mixed.
         grouped = {}
         for base, quote, exchange, bid, ask in all_quotes:
-            coin = eligible_coins.get(base) or {}
-            reference = float(coin.get("current_price") or 0)
-            if reference <= 0 or bid <= 0 or ask <= 0 or ask < bid:
+            references = [float(c.get("current_price") or 0)
+                          for c in eligible_coins.get(base, [])]
+            if not references or bid <= 0 or ask <= 0 or ask < bid:
                 continue
-            bid_deviation = abs(bid / reference - 1)
-            ask_deviation = abs(ask / reference - 1)
-            if bid_deviation > 0.10 or ask_deviation > 0.10:
+            # A duplicate ticker is valid if it matches at least one TOP-700 asset.
+            if not any(abs(bid / ref - 1) <= 0.10 and abs(ask / ref - 1) <= 0.10
+                       for ref in references if ref > 0):
                 log.info(
                     "Rejected suspicious ticker mapping %s %s on %s: bid %.10g ask %.10g reference %.10g",
                     base, quote, exchange, bid, ask, reference

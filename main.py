@@ -692,19 +692,15 @@ def scan_top10_sync(coins, force=False):
                             "sell_bid": sell[1], "spread": spread,
                         })
 
-        # Keep multiple independent routes per coin. This avoids hiding other
-        # venues where the same asset has a meaningful spread, while limiting
-        # one coin to two entries so the list remains diversified.
+        # Return ten distinct coins, each represented by its single best
+        # verified cross-exchange route. This makes the TOP-10 a coin ranking.
         ranked.sort(key=lambda item: item["spread"], reverse=True)
         result = []
-        seen_routes = set()
-        per_coin = {}
+        seen_coins = set()
         for item in ranked:
-            key = (item["base"], item["quote"], item["buy_exchange"], item["sell_exchange"])
-            if key in seen_routes or per_coin.get(item["base"], 0) >= 2:
+            if item["base"] in seen_coins:
                 continue
-            seen_routes.add(key)
-            per_coin[item["base"]] = per_coin.get(item["base"], 0) + 1
+            seen_coins.add(item["base"])
             result.append(item)
             if len(result) == 10:
                 break

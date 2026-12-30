@@ -24,9 +24,14 @@ COINS = []
 COINS_AT = 0
 COIN_TTL = 300
 COIN_SOURCE = "не загружен"
-# Discover the full exchange catalogue shipped with the installed CCXT version.
-# Each venue is checked at runtime for public spot markets and fetch_tickers support.
-EXCHANGE_IDS = list(dict.fromkeys(ccxt.exchanges))
+EXCHANGE_IDS = [
+    "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx",
+    "kraken", "coinbase", "cryptocom", "bitstamp", "gemini", "bitfinex",
+    "poloniex", "bitmart", "bingx", "whitebit", "coinex", "ascendex",
+    "lbank", "xt", "phemex", "woo", "hashkey", "toobit", "bitrue",
+    "biconomy", "bitvavo", "bitpanda", "exmo", "cex", "btcmarkets",
+    "independentreserve", "upbit", "bithumb", "bitbank", "bitflyer",
+]
 STABLE_QUOTES = ("USDT", "USDC", "USD")
 exchange_blocked_until = {}
 exchange_blocked_lock = threading.Lock()

@@ -115,10 +115,12 @@ def load_coins(force=False):
 # Public spot best-bid/best-ask adapters. No API keys and no CCXT market-catalog loading.
 # This is an expandable registry: only endpoints that return real quotes count as live.
 LIVE_REST_EXCHANGES = [
-    "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget",
-    "htx", "coinbase", "kraken", "bitstamp", "whitebit", "cryptocom",
-    "bingx", "bitrue", "bitvavo", "bitfinex", "poloniex",
-    "phemex", "bitmart", "coinex", "lbank",
+    "binance", "bybit", "okx", "kucoin", "gateio", "mexc", "bitget", "htx",
+    "kraken", "coinbase", "cryptocom", "bitstamp", "gemini", "bitfinex",
+    "poloniex", "bitmart", "bingx", "whitebit", "coinex", "ascendex",
+    "lbank", "xt", "phemex", "woo", "hashkey", "toobit", "bitrue",
+    "biconomy", "bitvavo", "bitpanda", "exmo", "cex", "btcmarkets",
+    "independentreserve", "upbit", "bithumb", "bitbank", "bitflyer",
 ]
 LIVE_REST_TIMEOUT = 3.5
 market_scan_lock = threading.Lock()

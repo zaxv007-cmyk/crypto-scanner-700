@@ -3,6 +3,7 @@ import time
 import logging
 import asyncio
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import ccxt
@@ -124,6 +125,15 @@ TOP10_CACHE_AT = 0
 TOP10_CACHE_TTL = 60
 MIN_MARKET_CAP_USD = 1_000_000
 TOP10_SCAN_LOCK = threading.Lock()
+
+@contextmanager
+def scan_lock_timeout(lock, timeout):
+    if not lock.acquire(timeout=timeout):
+        raise TimeoutError("Предыдущее сканирование ещё выполняется. Повтори через 5 секунд.")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _rest_ticker(exchange_id, base):
@@ -484,7 +494,7 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
     try:
         client = exchange_class({
             "enableRateLimit": True,
-            "timeout": 10000,
+            "timeout": 6000,
             "maxRetriesOnFailure": 0,
             "options": {"defaultType": "spot"},
         })
@@ -573,7 +583,7 @@ def scan_top10_sync(coins, force=False):
     if not force and TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
         return TOP10_CACHE
 
-    with TOP10_SCAN_LOCK:
+    with scan_lock_timeout(TOP10_SCAN_LOCK, 2):
         now = time.time()
         if not force and TOP10_CACHE is not None and now - TOP10_CACHE_AT < TOP10_CACHE_TTL:
             return TOP10_CACHE
@@ -623,7 +633,7 @@ def scan_top10_sync(coins, force=False):
         futures = {pool.submit(_fetch_exchange_bulk, exchange, wanted): exchange
                    for exchange in LIVE_REST_EXCHANGES}
         # Allow all configured venues time to load markets and return bounded batches.
-        done, pending = wait(futures, timeout=45)
+        done, pending = wait(futures, timeout=30)
         for future in done:
             try:
                 exchange, rows = future.result()
@@ -741,12 +751,17 @@ def arbitrage_top_keyboard():
 async def show_arbitrage_top10(query, force=False):
     try:
         await query.edit_message_text(
-            "⏳ Собираю котировки со всех подключённых бирж. Дождись завершения сканирования…"
+            "⏳ Загружаю список монет и котировки бирж. Обычно это занимает до 30–40 секунд…"
         )
-        coins = await get_coins()
+        coins = await asyncio.wait_for(get_coins(), timeout=35)
         if not coins:
             raise RuntimeError("TOP-700 coin list is empty")
-        snapshot = await asyncio.to_thread(scan_top10_sync, coins, force)
+        await query.edit_message_text(
+            f"⏳ Список из {len(coins)} монет загружен. Проверяю доступные биржи (лимит ожидания 30 секунд)…"
+        )
+        snapshot = await asyncio.wait_for(
+            asyncio.to_thread(scan_top10_sync, coins, force), timeout=38
+        )
         symbol_counts = {}
         for coin in coins:
             symbol = str(coin.get("symbol") or "").upper()
@@ -781,10 +796,25 @@ async def show_arbitrage_top10(query, force=False):
             reply_markup=arbitrage_top_keyboard(),
             disable_web_page_preview=True,
         )
+    except asyncio.TimeoutError:
+        log.error("Arbitrage TOP-10 request timed out")
+        try:
+            await query.edit_message_text(
+                "⏱ Сканирование превысило лимит ожидания. Медленные биржи пропущены. Нажми «Обновить ТОП-10» ещё раз.",
+                reply_markup=arbitrage_top_keyboard(),
+            )
+        except Exception:
+            pass
     except BadRequest as exc:
         if "Message is not modified" not in str(exc):
             log.exception("Could not display arbitrage TOP-10")
             await query.message.reply_text("Не удалось показать ТОП-10. Попробуй обновить ещё раз.")
+    except TimeoutError as exc:
+        log.warning("Arbitrage TOP-10 scan already running: %s", exc)
+        try:
+            await query.edit_message_text(str(exc), reply_markup=arbitrage_top_keyboard())
+        except Exception:
+            pass
     except Exception:
         log.exception("Arbitrage TOP-10 scan failed")
         try:

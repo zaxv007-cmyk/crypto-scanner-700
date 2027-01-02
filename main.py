@@ -494,7 +494,7 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
     try:
         client = exchange_class({
             "enableRateLimit": True,
-            "timeout": 6000,
+            "timeout": 10000,
             "maxRetriesOnFailure": 0,
             "options": {"defaultType": "spot"},
         })
@@ -529,7 +529,7 @@ def _fetch_exchange_bulk(exchange_id, wanted_bases):
             try:
                 tickers = client.fetch_tickers(batch)
                 if exchange_id == "cex" and offset + batch_size < len(symbols):
-                    time.sleep(1.0)
+                    time.sleep(2.0)
             except TypeError as exc:
                 # Never fall back to an unbounded fetch_tickers() call.
                 log.warning("Exchange %s does not support bounded ticker batches: %s",
@@ -629,11 +629,11 @@ def scan_top10_sync(coins, force=False):
         # Never let a slow or region-blocked exchange hold the user's scan hostage.
         # Each venue gets short HTTP timeouts; return partial results after a hard deadline.
         scan_started = time.monotonic()
-        pool = ThreadPoolExecutor(max_workers=len(LIVE_REST_EXCHANGES))
+        pool = ThreadPoolExecutor(max_workers=min(20, len(LIVE_REST_EXCHANGES)))
         futures = {pool.submit(_fetch_exchange_bulk, exchange, wanted): exchange
                    for exchange in LIVE_REST_EXCHANGES}
         # Allow all configured venues time to load markets and return bounded batches.
-        done, pending = wait(futures, timeout=30)
+        done, pending = wait(futures, timeout=52)
         for future in done:
             try:
                 exchange, rows = future.result()
@@ -751,16 +751,16 @@ def arbitrage_top_keyboard():
 async def show_arbitrage_top10(query, force=False):
     try:
         await query.edit_message_text(
-            "⏳ Загружаю список монет и котировки бирж. Обычно это занимает до 30–40 секунд…"
+            "⏳ Загружаю список монет и котировки бирж. Обычно это занимает до 1 минуты…"
         )
-        coins = await asyncio.wait_for(get_coins(), timeout=35)
+        coins = await asyncio.wait_for(get_coins(), timeout=40)
         if not coins:
             raise RuntimeError("TOP-700 coin list is empty")
         await query.edit_message_text(
-            f"⏳ Список из {len(coins)} монет загружен. Проверяю доступные биржи (лимит ожидания 30 секунд)…"
+            f"⏳ Список из {len(coins)} монет загружен. Проверяю доступные биржи (лимит ожидания около 50 секунд)…"
         )
         snapshot = await asyncio.wait_for(
-            asyncio.to_thread(scan_top10_sync, coins, force), timeout=38
+            asyncio.to_thread(scan_top10_sync, coins, force), timeout=60
         )
         symbol_counts = {}
         for coin in coins:
